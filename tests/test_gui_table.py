@@ -224,6 +224,68 @@ class EventTableTests(unittest.TestCase):
         self.window._add_event(nearby_hint)
         self.assertEqual(2, self.window.table.rowCount())
 
+    def test_race_start_added_after_hints_stays_in_replay_order(self):
+        later_hint = self._hint(frame=1800, time=30.0, car_idx=4, driver_name="Bob")
+        race_start = Incident(
+            time=1.0,
+            frame=60,
+            session_num=0,
+            car_idx=None,
+            kind="Race start",
+            severity="Info",
+            description="Race start",
+            source="Race start detector",
+        )
+
+        self.window._add_event(later_hint)
+        self.window._add_event(race_start)
+
+        self.assertEqual([60, 1800], [event.frame for event in self.window.incidents])
+        self.assertEqual(
+            race_start.event_id,
+            self.window.table.item(0, 1).data(Qt.ItemDataRole.UserRole),
+        )
+        self.assertEqual(
+            later_hint.event_id,
+            self.window.table.item(1, 1).data(Qt.ItemDataRole.UserRole),
+        )
+        self.assertEqual(0, self.window._row_by_event_id[race_start.event_id])
+        self.assertEqual(1, self.window._row_by_event_id[later_hint.event_id])
+
+    def test_legacy_event_without_session_uses_time_fallback(self):
+        early_marker = self._marker(frame=60, time=1.0)
+        # Pre-frame events have no frame or session; 30 s * 60 fps = frame 1800.
+        legacy_event = self._hint(
+            time=30.0, frame=None, session_num=None, car_idx=4, driver_name="Bob"
+        )
+
+        self.window._add_event(legacy_event)
+        self.window._add_event(early_marker)
+
+        self.assertIs(early_marker, self.window.incidents[0])
+        self.assertIs(legacy_event, self.window.incidents[1])
+
+    def test_equal_positions_keep_discovery_order_and_shift_checkboxes(self):
+        first = self._hint(frame=600, time=10.0, car_idx=4, driver_name="Bob")
+        later = self._hint(frame=900, time=15.0, car_idx=5, driver_name="Carol")
+        tied_marker = self._marker(frame=600, time=10.0, car_idx=6, driver_name="Dave")
+
+        self.window._add_event(first)
+        self.window._add_event(later)
+        tied_marker.include = False
+        self.window._add_event(tied_marker)
+
+        # bisect_right places the tied marker after the existing frame-600 row.
+        self.assertEqual([first, tied_marker, later], self.window.incidents)
+        self.assertEqual(
+            tied_marker.event_id,
+            self.window.table.item(1, 1).data(Qt.ItemDataRole.UserRole),
+        )
+        self.assertFalse(self.window.table.cellWidget(1, 0).isChecked())
+        self.assertTrue(self.window.table.cellWidget(2, 0).isChecked())
+        self.assertEqual(1, self.window._row_by_event_id[tied_marker.event_id])
+        self.assertEqual(2, self.window._row_by_event_id[later.event_id])
+
     def test_camera_picker_preserves_manual_group(self):
         self.window._set_camera_group_options(self.window.camera_group_combo, 7)
         self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
