@@ -565,6 +565,7 @@ class PreflightWorkerTests(unittest.TestCase):
             "frame": 60,
             "total_frames": 600,
             "session_num": 0,
+            "track_name": "",
             "video_dir": temporary,
             "video_dir_exists": True,
             "free_bytes": 10 * 1024 ** 3,

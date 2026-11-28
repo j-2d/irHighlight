@@ -10,8 +10,10 @@ from unittest.mock import patch
 
 from app.core import recorder as recorder_module
 from app.core.models import Incident, ReplayState
+from app.core.overlay_renderer import RenderResult, ass_escape
 from app.core.recorder import NativeRecorder, NativeVideoWatcher, VIDEO_EXTENSIONS
 from app.core.sdk_client import IRacingConnectionError, OfficialIncidentScanner
+from app.core.standings import StandingsSampler
 
 
 class FakeClock:
@@ -1088,6 +1090,419 @@ class NativeVideoWatcherTests(unittest.TestCase):
             )
 
             self.assertEqual(final, found)
+
+
+class OverlayGateway(FakeGateway):
+    """Fake with camera state, SDK values and track metadata for overlays."""
+
+    def __init__(self, video_dir: Path | None = None, *, fail_leader: bool = False,
+                 fail_capture: bool = False):
+        super().__init__(video_dir=video_dir)
+        self.fail_leader = fail_leader
+        self.fail_capture = fail_capture
+        self.camera_calls: list[tuple] = []
+        self.values = {
+            "CamCameraState": 0x0021,
+            "CamGroupNumber": 1,
+            "CamCameraNumber": 0,
+            "CamCarIdx": 3,
+        }
+
+    def value(self, key, default=None):
+        return self.values.get(key, default)
+
+    def track_info(self):
+        return {
+            "track_name": "Road America - Full Course",
+            "track_display_name": "Road America",
+            "track_config_name": "Full Course",
+        }
+
+    def set_auto_shot(self, enabled: bool) -> None:
+        self.camera_calls.append(("auto_shot", enabled))
+
+    def set_leader_camera(self, group: int, camera: int) -> None:
+        self.camera_calls.append(("leader", group, camera))
+        if self.fail_leader:
+            raise IRacingConnectionError("leader camera rejected")
+
+    def set_camera_state(self, state: int) -> None:
+        self.camera_calls.append(("state", state))
+
+    def set_car_camera(self, car_idx, group, camera) -> None:
+        self.camera_calls.append(("car", car_idx, group, camera))
+
+    def vidcap_active(self) -> bool:
+        return self.capture_active
+
+    def start_video_capture(self) -> None:
+        if self.fail_capture:
+            raise IRacingConnectionError("capture rejected")
+        super().start_video_capture()
+
+
+class SamplingGateway(FakeGateway):
+    """Advances replay frames and rotates the leader every other poll."""
+
+    def __init__(self):
+        super().__init__()
+        # replay_state() advances the index before each sample; the first two
+        # polls confirm the initial leader, then two polls confirm the change.
+        self.sequence = [[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 2, 1], [0, 2, 1]]
+        self.index = 0
+        self.frame = 0
+        self.playing = True
+
+    def replay_state(self) -> ReplayState:
+        state = super().replay_state()
+        self.index += 1
+        return ReplayState(
+            frame=state.frame,
+            frame_end=state.frame_end,
+            session_time=state.session_time,
+            session_num=0,
+            is_playing=True,
+            camera_car_idx=-1,
+        )
+
+    def value(self, key, default=None):
+        if key == "CarIdxPosition":
+            return self.sequence[min(self.index, len(self.sequence) - 1)]
+        if key == "ReplayFrameNum":
+            return self.frame
+        if key == "ReplaySessionTime":
+            return self.frame / 60.0
+        if key in ("CarIdxLapDistPct", "CarIdxLap", "CarIdxLapCompleted"):
+            return [0.0, 0.9, 0.8]
+        return default
+
+
+def fake_combine_ffmpeg(command, timeout, *, interruptible=True):
+    """Stand in for the native combine steps without spawning FFmpeg."""
+
+    Path(command[-1]).write_bytes(b"combined")
+    return subprocess.CompletedProcess(command, 0, "", "")
+
+
+def fake_overlay_ffmpeg(command, timeout, *, interruptible=True):
+    """Fake every FFmpeg call made by the combine *and* the real renderer."""
+
+    if "-version" in command:
+        return subprocess.CompletedProcess(command, 0, "ffmpeg version 7.0-test", "")
+    if "-filters" in command:
+        return subprocess.CompletedProcess(command, 0, " ass\n scale\n", "")
+    if "-i" in command and "-y" not in command:
+        # Renderer geometry probe: keep the native clip untouched.
+        return subprocess.CompletedProcess(
+            command, 1, "", "Stream #0:0: Video: wmv, 1280x720, 60 fps"
+        )
+    output = Path(command[-1])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b"rendered video")
+    return subprocess.CompletedProcess(command, 0, "", "")
+
+
+def make_incident(frame: int = 600) -> Incident:
+    return Incident(
+        time=frame / 60.0,
+        kind="Replay incident marker",
+        severity="Official",
+        description="overlay test",
+        frame=frame,
+    )
+
+
+class OverlayRecorderTests(unittest.TestCase):
+    def setUp(self):
+        self._original_watcher = recorder_module.NativeVideoWatcher
+        recorder_module.NativeVideoWatcher = ImmediateWatcher
+
+    def tearDown(self):
+        recorder_module.NativeVideoWatcher = self._original_watcher
+
+    def test_broll_pass_captures_file_and_restores_camera(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            video_dir.mkdir(parents=True)
+            gateway = OverlayGateway(video_dir=video_dir)
+            recorder = NativeRecorder(
+                [], 0.0, 0.0, str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                broll_enabled=True, broll_seconds=1.0,
+            )
+            statuses = []
+            recorder.status.connect(statuses.append)
+
+            broll = recorder._record_broll(gateway, [(ImmediateWatcher(video_dir), video_dir)])
+
+            self.assertIsNotNone(broll)
+            self.assertTrue(broll.is_file())
+            self.assertEqual("broll_1.mp4", broll.name)
+            self.assertEqual(recorder.broll_path, broll)
+            self.assertIn(("auto_shot", False), gateway.camera_calls)
+            self.assertIn(("leader", 1, 0), gateway.camera_calls)
+            self.assertIn(("state", 0x21), gateway.camera_calls)
+            self.assertIn(("car", 3, 1, 0), gateway.camera_calls)
+            self.assertFalse(gateway.capture_active)
+            self.assertTrue(any("B-roll saved" in line for line in statuses))
+
+    def test_broll_camera_or_capture_failure_is_non_fatal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            video_dir.mkdir(parents=True)
+            gateway = OverlayGateway(video_dir=video_dir, fail_capture=True)
+            recorder = NativeRecorder(
+                [], 0.0, 0.0, str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                broll_enabled=True, broll_seconds=1.0,
+            )
+            statuses = []
+            recorder.status.connect(statuses.append)
+
+            self.assertIsNone(
+                recorder._record_broll(gateway, [(ImmediateWatcher(video_dir), video_dir)])
+            )
+            self.assertIsNone(recorder.broll_path)
+            self.assertFalse(gateway.capture_active)
+            self.assertTrue(any("unavailable" in line.lower() for line in statuses))
+
+    def test_sampler_runs_inside_the_existing_replay_poll_loop(self):
+        recorder = NativeRecorder([], 0.0, 0.0, "", video_dir="", settle_seconds=0.0)
+        gateway = SamplingGateway()
+        incident = make_incident()
+        samples: list = []
+
+        reached, _handoff = recorder._wait_for_end_frame(
+            gateway, 240, 0,
+            sampler=StandingsSampler(), samples=samples,
+            driver_names={1: "Alice", 2: "Bob"}, incident=incident,
+        )
+
+        self.assertTrue(reached)
+        self.assertEqual(4, len(samples))
+        self.assertEqual(1, len(incident.lead_changes))
+        change = incident.lead_changes[0]
+        self.assertEqual(1, change.previous_leader_idx)
+        self.assertEqual(2, change.new_leader_idx)
+        self.assertGreaterEqual(change.frame, 0)
+
+    def test_post_combine_hook_runs_for_normal_stop_and_second_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            incidents = [make_incident(600), make_incident(1200)]
+            recorder = NativeRecorder(
+                incidents, 0.0, 0.0, str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: OverlayGateway(video_dir),
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            with patch.object(recorder, "_post_combine", wraps=recorder._post_combine) as hook:
+                recorder.run()
+            self.assertEqual(1, hook.call_count)
+            self.assertFalse(hook.call_args.kwargs.get("force", False))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0,
+                str(root / "output"), video_dir=str(video_dir), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(video_dir),
+            )
+            original_record = recorder._record_one
+
+            def record_and_stop(*args, **kwargs):
+                clip = original_record(*args, **kwargs)
+                recorder._stop = True
+                return clip
+
+            recorder._record_one = record_and_stop
+            with patch.object(recorder, "_post_combine", wraps=recorder._post_combine) as hook:
+                recorder.run()
+            self.assertTrue(any(call.kwargs.get("force") for call in hook.call_args_list))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            output.mkdir(parents=True)
+            combined = output / "highlights_force.mp4"
+            combined.write_bytes(b"combined")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0,
+                str(output), video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+            )
+            attempts = []
+
+            def stop_during_combine(*_args, **_kwargs):
+                attempts.append(1)
+                if len(attempts) == 1:
+                    recorder._stop = True
+                    return None
+                return combined
+
+            recorder._combine_clips = stop_during_combine
+            with patch.object(recorder, "_post_combine", wraps=recorder._post_combine) as hook:
+                recorder.run()
+            self.assertEqual(2, hook.call_count)
+            self.assertTrue(any(call.kwargs.get("force") for call in hook.call_args_list))
+
+    def test_single_clip_combine_uses_the_render_hook(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recorder = NativeRecorder(
+                [make_incident(600)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+            )
+            with patch.object(recorder, "_post_combine", wraps=recorder._post_combine) as hook:
+                recorder.run()
+            self.assertEqual(1, hook.call_count)
+            raw = hook.call_args.args[0]
+            self.assertIsNotNone(raw)
+            self.assertTrue(Path(raw).exists())
+            self.assertTrue((root / "output" / "highlight_manifest.json").exists())
+
+    def test_raw_combine_and_clips_survive_a_failed_overlay_render(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            output.mkdir(parents=True)
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, overlay_enabled=True,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            statuses = []
+            recorder.status.connect(statuses.append)
+            failed = RenderResult(attempted=True, error="no libass")
+            with patch.object(recorder_module.OverlayRenderer, "render_all", return_value=failed):
+                recorder.run()
+
+            raw_files = list(output.glob("highlights_*.mp4"))
+            self.assertEqual(1, len(raw_files))
+            self.assertEqual(b"combined", raw_files[0].read_bytes())
+            self.assertEqual(2, len(recorder._clips))
+            self.assertTrue(all(path.exists() for path in recorder._clips))
+            self.assertTrue(any("preserved" in line.lower() for line in statuses))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(str(raw_files[0]), manifest["combined_output"])
+
+    def test_manifest_records_render_plan_settings_and_track(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, overlay_enabled=True,
+                event_name="Summer Cup", intro_seconds=2.0,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            final = output / "highlights.mp4"
+
+            def fake_render_all(self, plan, incidents, broll, raw, sample_clip=None):
+                final.write_bytes(b"overlay video")
+                return RenderResult(True, True, [], True, str(final), "")
+
+            with patch.object(recorder_module.OverlayRenderer, "render_all", fake_render_all):
+                recorder.run()
+
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(2, manifest["schema_version"])
+            self.assertEqual("Road America - Full Course", manifest["track_name"])
+            self.assertEqual("Summer Cup", manifest["event_name"])
+            self.assertIsNone(manifest["broll_clip"])
+            self.assertEqual(5, manifest["overlay_settings"]["leaderboard_rows"])
+            self.assertTrue(manifest["overlay_settings"]["overlay_enabled"])
+            self.assertEqual(str(final), manifest["combined_output"])
+            self.assertEqual(2, len(manifest["render_plan"]["clips"]))
+            self.assertTrue(manifest["render"]["final_ok"])
+
+    def test_real_renderer_finds_incident_titles_after_combine_rewrites_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            first = make_incident(600)
+            first.kind = "Crash {first}"
+            first.overlay_title = 'Title, "one"'
+            second = make_incident(1200)
+            second.kind = "Spin {second}"
+            second.overlay_title = "Title two"
+            recorder = NativeRecorder(
+                [first, second], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=True, intro_seconds=1.0, broll_enabled=False,
+                broll_time_offset=0.25, leaderboard_enabled=False,
+                overlay_width=1280, overlay_height=720, overlay_fps=60,
+            )
+            recorder._run_ffmpeg = fake_overlay_ffmpeg
+            done = []
+            errors = []
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+
+            with patch("shutil.which", side_effect=lambda name: "ffmpeg" if name == "ffmpeg" else None):
+                recorder.run()
+
+            final = output / "highlights.mp4"
+            self.assertEqual([], errors)
+            self.assertEqual([str(final)], done)
+            self.assertTrue(final.exists())
+            ass_files = sorted(output.glob("clip_*.ass"))
+            self.assertEqual(2, len(ass_files))
+            content = "\n".join(path.read_text(encoding="utf-8") for path in ass_files)
+            for incident in (first, second):
+                # The incident (not a blank fallback) must survive the combine.
+                self.assertIn(ass_escape(incident.kind), content)
+                self.assertIn(ass_escape(incident.overlay_title), content)
+                self.assertEqual(str(final), incident.output_path)
+            self.assertEqual(
+                1, len(list(output.glob("highlights_*_raw.mp4")))
+            )
+            intro_files = sorted(output.glob("intro_*.ass"))
+            self.assertEqual(1, len(intro_files))
+            self.assertIn("0:00:00.25", intro_files[0].read_text(encoding="utf-8"))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(str(final), manifest["combined_output"])
+            self.assertEqual(0.25, manifest["overlay_settings"]["broll_time_offset"])
+
+    def test_cleared_driver_names_are_not_reseeded_during_recording(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = OverlayGateway(root / "videos")
+            gateway.names = {3: "Alice"}
+            untouched = make_incident(600)
+            untouched.car_idx = 3
+            cleared = make_incident(1200)
+            cleared.car_idx = 3
+            cleared.driver_names = []
+            cleared.drivers_edited = True
+            recorder = NativeRecorder(
+                [untouched, cleared], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+
+            recorder.run()
+
+            self.assertEqual(["Alice"], untouched.driver_names)
+            self.assertEqual([], cleared.driver_names)
+
+    def test_broll_time_offset_is_exposed_to_the_renderer(self):
+        recorder = NativeRecorder(
+            [], 0.0, 0.0, "", video_dir="", settle_seconds=0.0,
+            broll_time_offset=-1.25,
+        )
+
+        self.assertEqual(-1.25, recorder.overlay_settings.broll_time_offset)
 
 
 if __name__ == "__main__":

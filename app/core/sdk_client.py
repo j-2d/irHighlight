@@ -197,6 +197,45 @@ class IRacingGateway:
                 types[session_num] = name
         return types
 
+    def track_info(self) -> dict[str, str]:
+        """Return the replay's track names from WeekendInfo session YAML.
+
+        pyirsdk exposes session info through the same ``__getitem__`` path as
+        telemetry vars, and entries may be dictionaries or attribute objects.
+        Missing YAML must never block a run, so failures return blank strings.
+        """
+
+        def read(entry: Any, *names: str) -> str:
+            for name in names:
+                if isinstance(entry, dict):
+                    raw = entry.get(name)
+                else:
+                    raw = getattr(entry, name, None)
+                if raw is not None:
+                    text = str(raw).strip()
+                    if text:
+                        return text
+            return ""
+
+        try:
+            info = self.value("WeekendInfo", None)
+        except Exception:
+            info = None
+        if not info:
+            return {"track_name": "", "track_display_name": "", "track_config_name": ""}
+        display = read(info, "TrackDisplayName", "TrackName")
+        config = read(info, "TrackConfigName")
+        fallback = read(info, "TrackName")
+        display_name = display or fallback
+        track_name = display_name
+        if display_name and config:
+            track_name = f"{display_name} - {config}"
+        return {
+            "track_name": track_name,
+            "track_display_name": display_name,
+            "track_config_name": config,
+        }
+
     @staticmethod
     def is_practice_or_qualifying_session(session_type: str | None) -> bool:
         value = (session_type or "").strip().lower()
@@ -391,6 +430,42 @@ class IRacingGateway:
             max(0, int(camera)),
         )
 
+    def set_leader_camera(self, group: int = 1, camera: int = 0) -> None:
+        """Select iRacing's leader-focused camera for a B-roll pass."""
+
+        # Like csMode=at_incident (-3), csMode=at_leader (-2) must be masked to
+        # 16 bits so pyirsdk packs it into the correct WPARAM layout.
+        leader_pos = self._constant("csMode", "at_leader", -2) & 0xFFFF
+        self._command(
+            "cam_switch_pos",
+            leader_pos,
+            max(1, int(group)),
+            max(0, int(camera)),
+        )
+
+    def set_auto_shot(self, enabled: bool) -> None:
+        """Turn only the auto-shot bit on or off, preserving all other flags.
+
+        Read the telemetry variable ``CamCameraState``; the ``CameraState``
+        enum class is not a telemetry reading and would yield only the single
+        flag, clearing every other camera bit.
+        """
+
+        flag = self._constant("CameraState", "use_auto_shot_selection", 0x0010) & 0xFFFF
+        state = self._as_int(self.value("CamCameraState", 0)) & 0xFFFF
+        new_state = (state | flag) if enabled else (state & ~flag)
+        self._command("cam_set_state", new_state & 0xFFFF)
+
+    def set_camera_state(self, state: int) -> None:
+        """Restore a previously captured full camera state."""
+
+        self._command("cam_set_state", self._as_int(state) & 0xFFFF)
+
+    def set_car_camera(self, car_idx: int | None, group: int = 1, camera: int = 0) -> None:
+        """Reselect a car-focused camera, or the plain group/camera when unknown."""
+
+        self.set_camera(group=group, camera=camera, car_idx=car_idx)
+
     def set_incident_auto_camera(self, group: int = 1, camera: int = 0) -> None:
         self._command(
             "cam_set_state",
@@ -480,6 +555,15 @@ class PreflightWorker(QThread):
             gateway = self.gateway_factory()
             gateway.connect()
             state = gateway.replay_state()
+            track_name = ""
+            track_info = getattr(gateway, "track_info", None)
+            if callable(track_info):
+                try:
+                    info = track_info()
+                    if isinstance(info, dict):
+                        track_name = str(info.get("track_name", ""))
+                except Exception:
+                    track_name = ""
             video_path = Path(self.video_dir).expanduser() if self.video_dir else None
             disk_probe = video_path
             while disk_probe and not disk_probe.exists() and disk_probe.parent != disk_probe:
@@ -499,6 +583,7 @@ class PreflightWorker(QThread):
                 "frame": state.frame,
                 "total_frames": state.total_frames,
                 "session_num": state.session_num,
+                "track_name": track_name,
                 "video_dir": self.video_dir,
                 "video_dir_exists": bool(video_path and video_path.is_dir()),
                 "free_bytes": free_bytes,
@@ -518,6 +603,8 @@ class PreflightWorker(QThread):
                 )
             else:
                 self.status.emit("Connected to iRacing, but no replay is loaded.")
+            if track_name:
+                self.status.emit(f"Detected track: {track_name}")
             if video_path and not video_path.is_dir():
                 self.status.emit(
                     f"Configured native video folder does not exist yet: {video_path}. "

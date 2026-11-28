@@ -84,6 +84,8 @@ class MainWindow(QMainWindow):
         self._record_failed = False
         self._official_scan_failed = False
         self._hint_scan_failed = False
+        self._updating_table = False
+        self._driver_names: dict[int, str] = {}
 
         self.preflight_worker: PreflightWorker | None = None
         self.scanner: OfficialIncidentScanner | None = None
@@ -214,6 +216,98 @@ class MainWindow(QMainWindow):
         race_grid.addWidget(self.race_start_status, 3, 0, 1, 5)
         layout.addWidget(race_box)
 
+        overlay_box = QGroupBox("Overlay (titles, intro and leaderboard)")
+        overlay_grid = QGridLayout(overlay_box)
+        self.overlay_enabled = QCheckBox("Enable rendered overlays")
+        self.event_name = QLineEdit()
+        self.event_name.setPlaceholderText("Defaults to the detected track name")
+        self.detected_track = QLabel("Detected: —")
+        self.detected_track.setObjectName("detectedTrack")
+        self.intro_seconds = QDoubleSpinBox()
+        self.intro_seconds.setRange(0, 30)
+        self.intro_seconds.setDecimals(1)
+        self.intro_seconds.setSuffix(" sec")
+        self.broll_enabled = QCheckBox("Record B-roll intro (uses real replay time)")
+        self.broll_camera_group = QSpinBox()
+        self.broll_camera_group.setRange(1, 99)
+        self.broll_camera_index = QSpinBox()
+        self.broll_camera_index.setRange(0, 99)
+        self.broll_start_frame = QSpinBox()
+        self.broll_start_frame.setRange(0, 10_000_000)
+        self.broll_seconds = QDoubleSpinBox()
+        self.broll_seconds.setRange(1, 30)
+        self.broll_seconds.setDecimals(1)
+        self.broll_seconds.setSuffix(" sec")
+        self.broll_time_offset = QDoubleSpinBox()
+        self.broll_time_offset.setRange(-30, 30)
+        self.broll_time_offset.setDecimals(2)
+        self.broll_time_offset.setSuffix(" sec")
+        self.leaderboard_enabled = QCheckBox("Burn in standings (inside selected clips)")
+        self.leaderboard_rows = QSpinBox()
+        self.leaderboard_rows.setRange(3, 12)
+        self.overlay_font_family = QLineEdit("Arial")
+        self.overlay_fonts_dir = QLineEdit()
+        self.overlay_fonts_dir.setPlaceholderText("Empty uses the Windows Fonts folder")
+        font_dir_btn = QPushButton("Fonts folder…")
+        font_dir_btn.clicked.connect(self._browse_fonts_dir)
+        self.overlay_time_offset = QDoubleSpinBox()
+        self.overlay_time_offset.setRange(-30, 30)
+        self.overlay_time_offset.setDecimals(2)
+        self.overlay_time_offset.setSuffix(" sec")
+        self.overlay_width = QSpinBox()
+        self.overlay_width.setRange(0, 7680)
+        self.overlay_height = QSpinBox()
+        self.overlay_height.setRange(0, 4320)
+        self.overlay_fps = QSpinBox()
+        self.overlay_fps.setRange(0, 240)
+
+        self.broll_enabled.setToolTip(
+            "Records a separate replay pass in real time before the highlights; "
+            "the pass adds the configured B-roll length (plus file flush time) to the run."
+        )
+        self.broll_camera_group.setToolTip("Camera group used for the B-roll pass (leader camera).")
+        self.broll_camera_index.setToolTip("Camera number within the B-roll camera group.")
+        self.broll_time_offset.setToolTip(
+            "Shifts the intro event/title cues inside the rendered intro (clamped to its length)."
+        )
+        self.overlay_time_offset.setToolTip(
+            "Correction for native clips that start with a pause; shifts all overlay cue times."
+        )
+        for spinbox in (self.overlay_width, self.overlay_height, self.overlay_fps):
+            spinbox.setToolTip("Fallback only when FFmpeg cannot read the native clip geometry.")
+        overlay_grid.addWidget(self.overlay_enabled, 0, 0, 1, 3)
+        overlay_grid.addWidget(QLabel("Event name:"), 1, 0)
+        overlay_grid.addWidget(self.event_name, 1, 1)
+        overlay_grid.addWidget(self.detected_track, 1, 2)
+        overlay_grid.addWidget(QLabel("Intro length:"), 2, 0)
+        overlay_grid.addWidget(self.intro_seconds, 2, 1)
+        overlay_grid.addWidget(self.broll_enabled, 3, 0, 1, 3)
+        overlay_grid.addWidget(QLabel("B-roll camera group:"), 4, 0)
+        overlay_grid.addWidget(self.broll_camera_group, 4, 1)
+        overlay_grid.addWidget(QLabel("Camera:"), 4, 2)
+        overlay_grid.addWidget(self.broll_camera_index, 4, 3)
+        overlay_grid.addWidget(QLabel("B-roll start frame:"), 5, 0)
+        overlay_grid.addWidget(self.broll_start_frame, 5, 1)
+        overlay_grid.addWidget(QLabel("B-roll length:"), 5, 2)
+        overlay_grid.addWidget(self.broll_seconds, 5, 3)
+        overlay_grid.addWidget(QLabel("B-roll time offset:"), 6, 0)
+        overlay_grid.addWidget(self.broll_time_offset, 6, 1)
+        overlay_grid.addWidget(self.leaderboard_enabled, 7, 0, 1, 3)
+        overlay_grid.addWidget(QLabel("Leaderboard rows:"), 8, 0)
+        overlay_grid.addWidget(self.leaderboard_rows, 8, 1)
+        overlay_grid.addWidget(QLabel("Font family:"), 9, 0)
+        overlay_grid.addWidget(self.overlay_font_family, 9, 1)
+        overlay_grid.addWidget(QLabel("Fonts folder:"), 10, 0)
+        overlay_grid.addWidget(self.overlay_fonts_dir, 10, 1)
+        overlay_grid.addWidget(font_dir_btn, 10, 2)
+        overlay_grid.addWidget(QLabel("Cue time offset:"), 11, 0)
+        overlay_grid.addWidget(self.overlay_time_offset, 11, 1)
+        overlay_grid.addWidget(QLabel("Fallback size:"), 12, 0)
+        overlay_grid.addWidget(self.overlay_width, 12, 1)
+        overlay_grid.addWidget(self.overlay_height, 12, 2)
+        overlay_grid.addWidget(self.overlay_fps, 12, 3)
+        layout.addWidget(overlay_box)
+
         filters_box = QGroupBox("Event sources and filters")
         filters_layout = QHBoxLayout(filters_box)
         self.chk_race_start = QCheckBox("Race start")
@@ -245,12 +339,18 @@ class MainWindow(QMainWindow):
 
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["Include", "Frame", "Replay time", "Driver", "Type", "Severity", "Evidence", "Status"]
+            ["Include", "Frame", "Replay time", "Drivers", "Type", "Severity", "Evidence", "Status"]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # Only the Drivers cell (column 3) carries ItemIsEditable; every other
+        # cell clears that flag so double-clicking elsewhere cannot edit it.
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
+        self.table.itemChanged.connect(self._on_driver_names_changed)
         self.table.itemSelectionChanged.connect(self._update_controls)
         header = self.table.horizontalHeader()
         for column in (0, 1, 2, 3, 4, 5, 7):
@@ -289,6 +389,7 @@ class MainWindow(QMainWindow):
             QLabel#title { font-size:24px; font-weight:700; }
             QLabel#subtitle { color:#9aa4b2; }
             QLabel#connectionStatus { color:#9cc9ff; font-weight:600; }
+            QLabel#detectedTrack { color:#9aa4b2; }
             QGroupBox { border:1px solid #394352; border-radius:8px; margin-top:8px;
                         padding:10px; font-weight:600; }
             QLineEdit,QDoubleSpinBox,QSpinBox,QTableWidget,QTextEdit {
@@ -315,6 +416,23 @@ class MainWindow(QMainWindow):
         self.race_start_auto_detect.setChecked(settings.race_start_auto_detect)
         self._set_camera_group_options(self.race_start_camera_combo, settings.race_start_camera_group)
         self.race_start_camera_index.setValue(settings.race_start_camera_index)
+        self.overlay_enabled.setChecked(settings.overlay_enabled)
+        self.event_name.setText(settings.event_name)
+        self.intro_seconds.setValue(settings.intro_seconds)
+        self.broll_enabled.setChecked(settings.broll_enabled)
+        self.broll_camera_group.setValue(settings.broll_camera_group)
+        self.broll_camera_index.setValue(settings.broll_camera_index)
+        self.broll_start_frame.setValue(settings.broll_start_frame)
+        self.broll_seconds.setValue(settings.broll_seconds)
+        self.broll_time_offset.setValue(settings.broll_time_offset)
+        self.leaderboard_enabled.setChecked(settings.leaderboard_enabled)
+        self.leaderboard_rows.setValue(settings.leaderboard_rows)
+        self.overlay_font_family.setText(settings.overlay_font_family)
+        self.overlay_fonts_dir.setText(settings.overlay_fonts_dir)
+        self.overlay_time_offset.setValue(settings.overlay_time_offset)
+        self.overlay_width.setValue(settings.overlay_width)
+        self.overlay_height.setValue(settings.overlay_height)
+        self.overlay_fps.setValue(settings.overlay_fps)
         filters = settings.filters
         self.chk_race_start.setChecked(filters.get("race_start", True))
         self.chk_marker.setChecked(filters.get("replay_marker", True))
@@ -337,6 +455,23 @@ class MainWindow(QMainWindow):
             race_start_auto_detect=self.race_start_auto_detect.isChecked(),
             race_start_camera_group=self._camera_group_value(self.race_start_camera_combo),
             race_start_camera_index=self.race_start_camera_index.value(),
+            event_name=self.event_name.text().strip(),
+            overlay_enabled=self.overlay_enabled.isChecked(),
+            intro_seconds=self.intro_seconds.value(),
+            broll_enabled=self.broll_enabled.isChecked(),
+            broll_camera_group=self.broll_camera_group.value(),
+            broll_camera_index=self.broll_camera_index.value(),
+            broll_start_frame=self.broll_start_frame.value(),
+            broll_seconds=self.broll_seconds.value(),
+            broll_time_offset=self.broll_time_offset.value(),
+            leaderboard_enabled=self.leaderboard_enabled.isChecked(),
+            leaderboard_rows=self.leaderboard_rows.value(),
+            overlay_font_family=self.overlay_font_family.text().strip() or "Arial",
+            overlay_fonts_dir=self.overlay_fonts_dir.text().strip(),
+            overlay_time_offset=self.overlay_time_offset.value(),
+            overlay_width=self.overlay_width.value(),
+            overlay_height=self.overlay_height.value(),
+            overlay_fps=self.overlay_fps.value(),
             filters={
                 "race_start": self.chk_race_start.isChecked(),
                 "replay_marker": self.chk_marker.isChecked(),
@@ -375,7 +510,12 @@ class MainWindow(QMainWindow):
         if path:
             self.video_dir.setText(path)
 
-
+    def _browse_fonts_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose folder containing overlay fonts", self.overlay_fonts_dir.text()
+        )
+        if path:
+            self.overlay_fonts_dir.setText(path)
 
     def _start_preflight(self) -> None:
         if self._activity:
@@ -576,6 +716,8 @@ class MainWindow(QMainWindow):
             self.connection_status.setText("iRacing connected • replay loaded")
         else:
             self.connection_status.setText("iRacing connected • load a replay")
+        track = str(details.get("track_name") or "").strip()
+        self.detected_track.setText(f"Detected: {track}" if track else "Detected: —")
         video = details.get("video_dir")
         if video:
             self._log(f"Native video folder: {video}")
@@ -604,6 +746,9 @@ class MainWindow(QMainWindow):
         self._save_settings(announce=False)
         self._clear_events()
         self._official_scan_failed = False
+        # Marker metadata names only the camera car; the map lets a near-miss's
+        # second car be seeded into the editable Drivers cell.
+        self._driver_names = _fetch_driver_names(self._log)
         self._begin_activity("official")
         self.connection_status.setText("Finding replay markers…")
         self.progress.setRange(0, 0)
@@ -656,7 +801,8 @@ class MainWindow(QMainWindow):
         if self._activity:
             return
         self._save_settings(announce=False)
-        self.detector = IncidentDetector(driver_names=_fetch_driver_names(getattr(self, "_log", None)))
+        self._driver_names = _fetch_driver_names(self._log)
+        self.detector = IncidentDetector(driver_names=self._driver_names)
         self._hint_scan_failed = False
         self._begin_activity("hints")
         self.progress.setRange(0, 0)
@@ -793,6 +939,39 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    def _driver_names_text(self, event: Incident) -> str:
+        """Seed the editable cell from saved names and known car indexes."""
+
+        names = [name.strip() for name in (event.driver_names or []) if name and name.strip()]
+        # A user-cleared cell stays clear; do not re-seed it from the camera
+        # driver or the second car's index.
+        if event.drivers_edited:
+            return ", ".join(names)
+        camera_driver = (event.driver_name or "").strip()
+        if not names and camera_driver:
+            names = [camera_driver]
+        if event.car_idx_b is not None and event.car_idx_b >= 0:
+            other = str(self._driver_names.get(event.car_idx_b, "")).strip()
+            if other and other not in names:
+                names.append(other)
+        return ", ".join(names)
+
+    def _on_driver_names_changed(self, item: QTableWidgetItem) -> None:
+        """Persist only user edits in the Drivers column to the incident."""
+
+        if self._updating_table or item.column() != 3:
+            return
+        row_item = self.table.item(item.row(), 1)
+        if row_item is None:
+            return
+        event = self._events_by_id.get(str(row_item.data(Qt.ItemDataRole.UserRole)))
+        if event is None:
+            return
+        names = [part.strip() for part in item.text().split(",") if part.strip()]
+        event.drivers_edited = True
+        if names != event.driver_names:
+            event.driver_names = names
+
     @staticmethod
     def _event_order_key(event: Incident) -> tuple[int, int]:
         """Replay position used to keep incidents in chronological order.
@@ -850,7 +1029,12 @@ class MainWindow(QMainWindow):
             else f"{event.time:,.2f}s"
         )
         self.table.setItem(row, 2, QTableWidgetItem(replay_time))
-        self.table.setItem(row, 3, QTableWidgetItem(event.driver_name or "Unknown"))
+        # Programmatic population must not be mistaken for a user edit.
+        self._updating_table = True
+        try:
+            self.table.setItem(row, 3, QTableWidgetItem(self._driver_names_text(event)))
+        finally:
+            self._updating_table = False
         self.table.setItem(row, 4, QTableWidgetItem(event.kind))
         sev_item = QTableWidgetItem(event.severity)
         sev_color = self._severity_color(event.severity)
@@ -863,6 +1047,22 @@ class MainWindow(QMainWindow):
         if status_color is not None:
             status_item.setForeground(QBrush(status_color))
         self.table.setItem(row, 7, status_item)
+        # Apply edit flags after every item exists: a later setItem would
+        # otherwise replace a cell and restore its default editable flags.
+        self._updating_table = True
+        try:
+            for column in range(self.table.columnCount()):
+                cell = self.table.item(row, column)
+                if cell is None:
+                    continue
+                flags = cell.flags()
+                if column == 3:
+                    flags |= Qt.ItemFlag.ItemIsEditable
+                else:
+                    flags &= ~Qt.ItemFlag.ItemIsEditable
+                cell.setFlags(flags)
+        finally:
+            self._updating_table = False
         self._update_controls()
 
     @staticmethod
@@ -961,6 +1161,9 @@ class MainWindow(QMainWindow):
             self._show_error("Select at least one event to record.")
             return
         self._save_settings(announce=False)
+        # Overlay fields are passed from saved settings so the recording worker
+        # does not depend on individual GUI widgets.
+        overlay_settings = self.settings_store.load()
         self._record_failed = False
         self._begin_activity("record")
         self.progress.setRange(0, 100)
@@ -978,8 +1181,25 @@ class MainWindow(QMainWindow):
             auto_camera=self.auto_camera.isChecked(),
             camera_group=self._camera_group_value(self.camera_group_combo),
             camera_index=self.camera_index.value(),
+            event_name=overlay_settings.event_name,
+            overlay_enabled=overlay_settings.overlay_enabled,
+            intro_seconds=overlay_settings.intro_seconds,
+            broll_enabled=overlay_settings.broll_enabled,
+            broll_camera_group=overlay_settings.broll_camera_group,
+            broll_camera_index=overlay_settings.broll_camera_index,
+            broll_start_frame=overlay_settings.broll_start_frame,
+            broll_seconds=overlay_settings.broll_seconds,
+            broll_time_offset=overlay_settings.broll_time_offset,
+            leaderboard_enabled=overlay_settings.leaderboard_enabled,
+            leaderboard_rows=overlay_settings.leaderboard_rows,
+            overlay_font_family=overlay_settings.overlay_font_family,
+            overlay_fonts_dir=overlay_settings.overlay_fonts_dir,
+            overlay_time_offset=overlay_settings.overlay_time_offset,
+            overlay_width=overlay_settings.overlay_width,
+            overlay_height=overlay_settings.overlay_height,
+            overlay_fps=overlay_settings.overlay_fps,
         )
-        self.recorder.status.connect(self._log)
+        self.recorder.status.connect(self._record_status)
         self.recorder.progress.connect(self._record_progress)
         self.recorder.event_done.connect(self._record_event_done)
         self.recorder.error.connect(self._record_error)
@@ -994,6 +1214,12 @@ class MainWindow(QMainWindow):
     def _record_event_done(self, event: object) -> None:
         if isinstance(event, Incident):
             self._refresh_event_row(event)
+
+    def _record_status(self, message: str) -> None:
+        self._log(message)
+        if "Overlay rendering failed" in message:
+            # Overlays are optional: the native/video output is still usable.
+            self.connection_status.setText("Overlays skipped • native video preserved")
 
     def _record_error(self, message: str) -> None:
         self._record_failed = True
