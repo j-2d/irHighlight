@@ -5,7 +5,7 @@ from app.gui.main_window import MainWindow
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("iRacing Highlight Recorder")
+    app.setApplicationName("irHighlights")
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()

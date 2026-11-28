@@ -24,13 +24,7 @@ def legacy_video_dir() -> Path:
 
 
 def default_output_dir() -> Path:
-    return Path(os.environ.get("USERPROFILE", Path.home())) / "OneDrive" / "Videos" / "iRacing Highlights"
-
-
-def legacy_output_dir() -> Path:
-    """The old non-OneDrive output default, kept only to migrate saved settings."""
-
-    return Path(os.environ.get("USERPROFILE", Path.home())) / "Videos" / "iRacing Highlights"
+    return Path(os.environ.get("USERPROFILE", Path.home())) / "OneDrive" / "Videos" / "irHighlights"
 
 
 def same_path(first: Path | str, second: Path | str) -> bool:
@@ -62,19 +56,6 @@ def migrate_legacy_video_dir(value: str) -> str:
         and _documents_dir().is_dir()
     ):
         return str(current)
-    return value
-
-
-def migrate_legacy_output_dir(value: str) -> str:
-    """Move a saved pre-OneDrive output default to the current OneDrive Videos."""
-
-    current = default_output_dir()
-    legacy = legacy_output_dir()
-    if same_path(value, legacy) and not same_path(current, legacy):
-        # OneDrive Videos is the common case; only migrate when the parent
-        # exists or when we can safely target the OneDrive profile path.
-        if current.parent.is_dir() or (Path(os.environ.get("USERPROFILE", Path.home())) / "OneDrive").is_dir():
-            return str(current)
     return value
 
 
@@ -223,7 +204,7 @@ class SettingsStore:
     def __init__(self, path: Path | None = None):
         if path is None:
             app_data = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-            path = app_data / "iRacing Highlight Recorder" / "settings.json"
+            path = app_data / "irHighlights" / "settings.json"
         self.path = Path(path)
 
     def load(self) -> AppSettings:
@@ -233,7 +214,6 @@ class SettingsStore:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             settings = AppSettings.from_dict(raw if isinstance(raw, dict) else {})
             settings.video_dir = migrate_legacy_video_dir(settings.video_dir)
-            settings.output_dir = migrate_legacy_output_dir(settings.output_dir)
             return settings
         except (OSError, ValueError, TypeError):
             # A corrupt preferences file must never stop the application from

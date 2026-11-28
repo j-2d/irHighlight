@@ -72,7 +72,7 @@ def _fetch_driver_names(log=None) -> dict[int, str]:
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("iRacing Highlight Recorder")
+        self.setWindowTitle("irHighlights")
         self.resize(1240, 860)
 
         self.settings_store = SettingsStore()
@@ -107,7 +107,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setSpacing(10)
 
-        title = QLabel("iRacing Highlight Recorder")
+        title = QLabel("irHighlights")
         title.setObjectName("title")
         subtitle = QLabel(
             "Official replay incident markers • optional telemetry hints • native iRacing video capture"
@@ -496,7 +496,7 @@ class MainWindow(QMainWindow):
 
     def _show_error(self, message: str) -> None:
         self._log("ERROR: " + message)
-        QMessageBox.warning(self, "iRacing Highlight Recorder", message)
+        QMessageBox.warning(self, "irHighlights", message)
 
     def _browse_output(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Choose output folder", self.output.text())

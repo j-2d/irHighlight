@@ -164,23 +164,24 @@ class SettingsStoreTests(unittest.TestCase):
         profile = Path("C:/Users/tester")
         with patch.dict("os.environ", {"USERPROFILE": str(profile)}):
             self.assertEqual(
-                profile / "OneDrive" / "Videos" / "iRacing Highlights",
+                profile / "OneDrive" / "Videos" / "irHighlights",
                 settings_module.default_output_dir(),
             )
 
-    def test_load_migrates_legacy_output_dir(self):
+    def test_default_settings_path_uses_irhighlights(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.dict("os.environ", {"APPDATA": temporary}):
+                store = SettingsStore()
+        self.assertEqual(Path(temporary) / "irHighlights" / "settings.json", store.path)
+
+    def test_saved_output_dir_is_preserved(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            legacy = root / "Videos" / "iRacing Highlights"
-            current = root / "OneDrive" / "Videos" / "iRacing Highlights"
-            (root / "OneDrive" / "Videos").mkdir(parents=True)
+            saved = str(root / "custom" / "highlights")
             path = root / "settings.json"
-            path.write_text(json.dumps({"output_dir": str(legacy)}), encoding="utf-8")
-            with patch.object(settings_module, "default_output_dir", return_value=current), \
-                    patch.object(settings_module, "legacy_output_dir", return_value=legacy), \
-                    patch.dict("os.environ", {"USERPROFILE": str(root)}):
-                loaded = SettingsStore(path).load()
-        self.assertEqual(str(current), loaded.output_dir)
+            path.write_text(json.dumps({"output_dir": saved}), encoding="utf-8")
+            loaded = SettingsStore(path).load()
+        self.assertEqual(saved, loaded.output_dir)
 
     def test_invalid_values_are_clamped_to_safe_defaults_or_ranges(self):
         settings = AppSettings.from_dict({

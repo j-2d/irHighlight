@@ -1,4 +1,4 @@
-# iRacing Highlight Recorder
+# irHighlights
 
 Windows desktop app for finding incident moments in an iRacing replay and recording selected highlights with **iRacing's own in-game video recorder**.
 
@@ -112,6 +112,6 @@ The B-roll intro is recorded in real time with iRacing's own recorder, so its co
 
 ## Settings and safety
 
-Settings are saved under `%APPDATA%\iRacing Highlight Recorder\settings.json`, not in the application install directory.
+Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory.
 
 This tool sends commands only to iRacing through its supported broadcast interface. It does not use keyboard automation for replay playback or video capture. Still, native capture can consume significant disk, CPU, and GPU resources; test a short replay first.
