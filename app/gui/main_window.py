@@ -208,6 +208,10 @@ class MainWindow(QMainWindow):
         )
         self._camera_groups: list[dict[str, object]] = []
         self._camera_group_name = ""
+        self._session_options: list[dict[str, object]] = []
+        self._session_checkboxes: dict[int, QCheckBox] = {}
+        self._scan_sessions_mode = "race_only"
+        self._scan_session_nums: list[int] = []
         self._set_camera_group_options(self.camera_group_combo, 1)
 
         settings_grid.addWidget(QLabel("Clip timing:"), 0, 0)
@@ -367,6 +371,47 @@ class MainWindow(QMainWindow):
         self.overlay_section.setContentLayout(overlay_grid)
         layout.addWidget(self.overlay_section)
 
+        sessions_box = QGroupBox("Sessions to scan")
+        sessions_layout = QVBoxLayout(sessions_box)
+        sessions_top = QHBoxLayout()
+        self.sessions_all_race_btn = QPushButton("All race sessions")
+        self.sessions_all_race_btn.clicked.connect(self._select_all_race_sessions)
+        self.sessions_all_btn = QPushButton("All")
+        self.sessions_all_btn.clicked.connect(self._select_all_sessions)
+        quick_btn_width = max(
+            self.sessions_all_race_btn.sizeHint().width(),
+            self.sessions_all_btn.sizeHint().width(),
+        )
+        self.sessions_all_race_btn.setFixedWidth(quick_btn_width)
+        self.sessions_all_btn.setFixedWidth(quick_btn_width)
+        sessions_top.addWidget(self.sessions_all_race_btn)
+        sessions_top.addWidget(self.sessions_all_btn)
+        sessions_top.addStretch()
+        self.sessions_hint = QLabel("From loaded replay SessionInfo")
+        self.sessions_hint.setObjectName("detectedTrack")
+        sessions_top.addWidget(self.sessions_hint)
+        sessions_layout.addLayout(sessions_top)
+
+        self.sessions_container = QWidget()
+        self.sessions_row = QHBoxLayout(self.sessions_container)
+        self.sessions_row.setContentsMargins(0, 0, 0, 0)
+        self.sessions_row.setSpacing(12)
+        self.sessions_placeholder = QLabel(
+            "Load an iRacing replay and click Check iRacing to list sessions."
+        )
+        self.sessions_placeholder.setWordWrap(True)
+        self.sessions_row.addWidget(self.sessions_placeholder)
+        self.sessions_row.addStretch()
+        sessions_layout.addWidget(self.sessions_container)
+
+        sessions_note = QLabel(
+            "Applies to “Find official incidents” and “Find optional telemetry hints”."
+        )
+        sessions_note.setWordWrap(True)
+        sessions_note.setObjectName("detectedTrack")
+        sessions_layout.addWidget(sessions_note)
+        layout.addWidget(sessions_box)
+
         filters_box = QGroupBox("Event sources and filters")
         filters_layout = QHBoxLayout(filters_box)
         self.chk_race_start = QCheckBox("Race start")
@@ -510,6 +555,9 @@ class MainWindow(QMainWindow):
         self.chk_crash.setChecked(filters.get("crash", True))
         self.chk_offtrack.setChecked(filters.get("offtrack", True))
         self.chk_nearmiss.setChecked(filters.get("near_miss", False))
+        self._scan_sessions_mode = settings.scan_sessions_mode
+        self._scan_session_nums = list(settings.scan_session_nums)
+        self._rebuild_session_checkboxes()
 
     def _settings_from_ui(self) -> AppSettings:
         return AppSettings(
@@ -551,6 +599,8 @@ class MainWindow(QMainWindow):
                 "offtrack": self.chk_offtrack.isChecked(),
                 "near_miss": self.chk_nearmiss.isChecked(),
             },
+            scan_sessions_mode=self._scan_sessions_mode,
+            scan_session_nums=sorted(self._selected_scan_session_nums()),
         )
 
     def _save_settings(self, announce: bool = True) -> None:
@@ -690,6 +740,113 @@ class MainWindow(QMainWindow):
         if normalized:
             self._log(f"Loaded {len(normalized)} camera group(s) from iRacing.")
 
+    @staticmethod
+    def _is_race_session_option(option: dict[str, object]) -> bool:
+        session_type = str(option.get("session_type") or "").lower()
+        session_name = str(option.get("session_name") or "").lower()
+        combined = f"{session_type} {session_name}"
+        return "race" in combined or "heat" in combined or "feature" in combined
+
+    def _default_scan_sessions(self, options: list[dict[str, object]]) -> set[int]:
+        race_nums = {
+            int(opt["num"])
+            for opt in options
+            if isinstance(opt.get("num"), int) and self._is_race_session_option(opt)
+        }
+        if race_nums:
+            return race_nums
+        return {int(opt["num"]) for opt in options if isinstance(opt.get("num"), int)}
+
+    def _apply_session_options(self, options: list[dict[str, object]]) -> None:
+        normalized: list[dict[str, object]] = []
+        for option in options:
+            if not isinstance(option, dict):
+                continue
+            try:
+                num = int(option.get("num"))
+            except (TypeError, ValueError):
+                continue
+            normalized.append(
+                {
+                    "num": num,
+                    "session_type": str(option.get("session_type") or "").strip(),
+                    "session_name": str(option.get("session_name") or "").strip(),
+                    "label": str(option.get("label") or f"S{num}").strip(),
+                }
+            )
+        normalized.sort(key=lambda item: int(item["num"]))
+        self._session_options = normalized
+        self._rebuild_session_checkboxes()
+
+    def _rebuild_session_checkboxes(self) -> None:
+        while self.sessions_row.count():
+            item = self.sessions_row.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        self._session_checkboxes = {}
+        options = self._session_options
+        if not options:
+            self.sessions_placeholder = QLabel(
+                "Load an iRacing replay and click Check iRacing to list sessions."
+            )
+            self.sessions_placeholder.setWordWrap(True)
+            self.sessions_row.addWidget(self.sessions_placeholder)
+            self.sessions_row.addStretch()
+            self.sessions_all_race_btn.setEnabled(False)
+            self.sessions_all_btn.setEnabled(False)
+            return
+
+        available_nums = [int(opt["num"]) for opt in options if isinstance(opt.get("num"), int)]
+        available_set = set(available_nums)
+        if self._scan_sessions_mode == "all":
+            selected = set(available_nums)
+        elif self._scan_sessions_mode == "custom":
+            selected = {n for n in self._scan_session_nums if n in available_set}
+            if not selected:
+                selected = self._default_scan_sessions(options)
+                self._scan_sessions_mode = "race_only"
+        else:
+            selected = self._default_scan_sessions(options)
+            self._scan_sessions_mode = "race_only"
+        self._scan_session_nums = sorted(selected)
+
+        for option in options:
+            num = int(option["num"])
+            checkbox = QCheckBox(str(option.get("label") or f"S{num}"))
+            checkbox.setChecked(num in selected)
+            checkbox.toggled.connect(self._on_session_checkbox_toggled)
+            self.sessions_row.addWidget(checkbox)
+            self._session_checkboxes[num] = checkbox
+        self.sessions_row.addStretch()
+        self.sessions_all_race_btn.setEnabled(True)
+        self.sessions_all_btn.setEnabled(True)
+
+    def _on_session_checkbox_toggled(self, _checked: bool) -> None:
+        self._scan_sessions_mode = "custom"
+        self._scan_session_nums = sorted(self._selected_scan_session_nums())
+
+    def _selected_scan_session_nums(self) -> set[int]:
+        if self._session_checkboxes:
+            return {num for num, cb in self._session_checkboxes.items() if cb.isChecked()}
+        return set(self._scan_session_nums)
+
+    def _set_session_selection(self, nums: set[int], mode: str) -> None:
+        self._scan_sessions_mode = mode
+        self._scan_session_nums = sorted(nums)
+        for num, checkbox in self._session_checkboxes.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(num in nums)
+            checkbox.blockSignals(False)
+
+    def _select_all_race_sessions(self) -> None:
+        self._set_session_selection(self._default_scan_sessions(self._session_options), "race_only")
+
+    def _select_all_sessions(self) -> None:
+        nums = {int(opt["num"]) for opt in self._session_options if isinstance(opt.get("num"), int)}
+        self._set_session_selection(nums, "all")
+
     def _refresh_camera_groups(self) -> None:
         gateway = None
         try:
@@ -812,6 +969,9 @@ class MainWindow(QMainWindow):
         camera_groups = details.get("camera_groups")
         if isinstance(camera_groups, list):
             self._apply_camera_groups(camera_groups)
+        sessions = details.get("sessions")
+        if isinstance(sessions, list):
+            self._apply_session_options(sessions)
 
     def _preflight_error(self, message: str) -> None:
         self.connection_status.setText("iRacing unavailable")
@@ -826,8 +986,20 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
 
+    def _selected_session_nums_for_scan(self) -> set[int] | None:
+        if self._session_options:
+            selected = self._selected_scan_session_nums()
+            if not selected:
+                self._show_error("Select at least one session to scan.")
+                return None
+            return selected
+        return None
+
     def _start_official_scan(self) -> None:
         if self._activity:
+            return
+        selected_sessions = self._selected_session_nums_for_scan()
+        if self._session_options and selected_sessions is None:
             return
         self._save_settings(announce=False)
         self._clear_events()
@@ -841,7 +1013,7 @@ class MainWindow(QMainWindow):
         self._log(
             "Finding official replay incident markers. iRacing must have this replay loaded and be out of the car."
         )
-        self.scanner = OfficialIncidentScanner()
+        self.scanner = OfficialIncidentScanner(selected_session_nums=selected_sessions)
         self.scanner.status.connect(self._log)
         self.scanner.incident_found.connect(self._add_event)
         self.scanner.progress.connect(self._official_progress)
@@ -886,6 +1058,9 @@ class MainWindow(QMainWindow):
     def _start_hint_scan(self) -> None:
         if self._activity:
             return
+        selected_sessions = self._selected_session_nums_for_scan()
+        if self._session_options and selected_sessions is None:
+            return
         self._save_settings(announce=False)
         self._driver_names = _fetch_driver_names(self._log)
         self.detector = IncidentDetector(driver_names=self._driver_names)
@@ -897,7 +1072,10 @@ class MainWindow(QMainWindow):
             "Scanning the replay from the start for optional telemetry candidates. "
             "This can take approximately the replay duration."
         )
-        self.hint_scanner = TelemetryHintScanner(playback_speed=HINT_SCAN_PLAYBACK_SPEED)
+        self.hint_scanner = TelemetryHintScanner(
+            playback_speed=HINT_SCAN_PLAYBACK_SPEED,
+            selected_session_nums=selected_sessions,
+        )
         self.hint_scanner.status.connect(self._log)
         self.hint_scanner.sample_ready.connect(self._on_telemetry_sample)
         self.hint_scanner.error.connect(self._hint_scan_error)

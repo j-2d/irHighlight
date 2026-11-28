@@ -216,6 +216,14 @@ class IRacingGatewayTests(unittest.TestCase):
             {0: "Practice", 1: "Lone Qualify", 2: "Race"},
             self.gateway.session_types(),
         )
+        self.assertEqual(
+            [
+                {"num": 0, "session_type": "Practice", "session_name": "", "label": "Practice (S0)"},
+                {"num": 1, "session_type": "Lone Qualify", "session_name": "", "label": "Lone Qualify (S1)"},
+                {"num": 2, "session_type": "Race", "session_name": "", "label": "Race (S2)"},
+            ],
+            self.gateway.session_options(),
+        )
         self.assertTrue(self.gateway.is_practice_or_qualifying_session("Practice"))
         self.assertTrue(self.gateway.is_practice_or_qualifying_session("Open Qualify"))
         self.assertFalse(self.gateway.is_practice_or_qualifying_session("Race"))
@@ -573,6 +581,7 @@ class PreflightWorkerTests(unittest.TestCase):
             "vidcap_enabled": True,
             "vidcap_active": False,
             "camera_groups": camera_groups,
+            "sessions": [],
         }, report)
         self.assertTrue(any("Replay at frame 60" in line for line in statuses))
         self.assertTrue(any("Available disk space" in line for line in statuses))

@@ -358,6 +358,7 @@ class NativeRecorder(QThread):
         samples: list | None = None,
         driver_names: dict[int, str] | None = None,
         incident: Incident | None = None,
+        camera_reapply: Callable[[], None] | None = None,
     ) -> tuple[bool, dict[str, object]]:
         expected_duration = max(1.0, (end_frame - start_frame) / 60.0)
         deadline = time.monotonic() + expected_duration + 25.0
@@ -366,6 +367,7 @@ class NativeRecorder(QThread):
         zero_end_polls = 0
         handoff_result: dict[str, object] = {}
         handoff_done = handoff_frame is None
+        last_camera_reapply = 0.0
         while time.monotonic() < deadline:
             if self._stop:
                 return False, handoff_result
@@ -380,6 +382,16 @@ class NativeRecorder(QThread):
                         handoff_result = {"handoff_applied": False, "handoff_error": str(exc)}
                         self.status.emit(f"Camera handoff failed: {exc}")
                 handoff_done = True
+            if (
+                camera_reapply is not None
+                and state.is_playing
+                and time.monotonic() - last_camera_reapply >= 2.0
+            ):
+                try:
+                    camera_reapply()
+                except Exception:
+                    pass
+                last_camera_reapply = time.monotonic()
             if sampler is not None and state.is_playing:
                 # Sampling shares the recording poll loop; no second SDK
                 # connection or polling thread is needed. It runs alongside
@@ -426,19 +438,23 @@ class NativeRecorder(QThread):
         shutil.copy2(source, destination)
         return destination
 
-    def _apply_camera(self, gateway: IRacingGateway, index: int, total: int) -> None:
-        self.status.emit(f"Clip {index}/{total}: applying iRacing incident auto-shot camera…")
+    def _apply_camera(self, gateway: IRacingGateway, incident: Incident, index: int, total: int) -> None:
+        self.status.emit(f"Clip {index}/{total}: applying iRacing camera for incident car…")
         try:
-            gateway.set_incident_auto_camera(self.camera_group, self.camera_index)
+            try:
+                gateway.set_auto_shot(False)
+            except IRacingConnectionError:
+                pass
+            gateway.set_car_camera(incident.car_idx, self.camera_group, self.camera_index)
         except IRacingConnectionError as auto_error:
-            # Some iRacing/SDK combinations can switch an incident camera but
-            # do not accept the auto-shot state flag. Preserve the configured
-            # camera group and angle instead of abandoning the whole run.
             self.status.emit(
-                f"Clip {index}/{total}: auto-shot unavailable ({auto_error}); "
+                f"Clip {index}/{total}: car camera unavailable ({auto_error}); "
                 "using the configured incident camera."
             )
-            gateway.set_incident_camera(self.camera_group, self.camera_index)
+            try:
+                gateway.set_incident_camera(self.camera_group, self.camera_index)
+            except IRacingConnectionError:
+                pass
 
     @staticmethod
     def _camera_plan(incident: Incident) -> dict | None:
@@ -463,7 +479,7 @@ class NativeRecorder(QThread):
             self.status.emit(
                 f"Clip {index}/{total}: race-start camera unavailable ({exc}); falling back to configured incident camera."
             )
-            self._apply_camera(gateway, index, total)
+            self._apply_camera(gateway, incident, index, total)
             return {
                 "start_camera_applied": False,
                 "start_camera_error": str(exc),
@@ -547,7 +563,13 @@ class NativeRecorder(QThread):
         self.status.emit("Recording B-roll intro footage with the configured replay camera…")
         saved = self._camera_snapshot(gateway)
         capture_started_at: float | None = None
+        ui_hidden = False
         try:
+            try:
+                gateway.set_ui_hidden(True)
+                ui_hidden = True
+            except IRacingConnectionError as exc:
+                self.status.emit(f"B-roll: could not hide iRacing overlay ({exc}); recording with overlay.")
             try:
                 auto_shot = getattr(gateway, "set_auto_shot", None)
                 if callable(auto_shot):
@@ -649,6 +671,11 @@ class NativeRecorder(QThread):
                 except Exception:
                     pass
                 self._capture_active = False
+            if ui_hidden:
+                try:
+                    gateway.set_ui_hidden(False)
+                except Exception as exc:
+                    self.status.emit(f"Could not restore iRacing overlay after B-roll: {exc}")
             for name, method_name, args in (
                 ("camera state", "set_camera_state", (saved["state"],)),
                 ("car camera", "set_car_camera",
@@ -725,7 +752,7 @@ class NativeRecorder(QThread):
                     "camera_seek_actual_frame": at_event.frame,
                     "camera_seek_inexact": True,
                 })
-            self._apply_camera(gateway, index, total)
+            self._apply_camera(gateway, incident, index, total)
 
         reached_start = self._seek_and_wait(
             gateway,
@@ -748,7 +775,11 @@ class NativeRecorder(QThread):
         if camera_plan is not None:
             camera_execution.update(self._apply_camera_plan_start(gateway, incident, index, total))
         elif self.auto_camera and start_frame == event_frame:
-            self._apply_camera(gateway, index, total)
+            self._apply_camera(gateway, incident, index, total)
+        if self.auto_camera and camera_plan is None:
+            # Re-apply right before capture/play; iRacing can snap focus back during
+            # seek/pause transitions, which caused later clips to stay on one car.
+            self._apply_camera(gateway, incident, index, total)
         if self.settle_seconds:
             time.sleep(self.settle_seconds)
 
@@ -760,8 +791,24 @@ class NativeRecorder(QThread):
         )
         self.status.emit(f"Clip {index}/{total}: starting native iRacing video capture…")
         capture_started_at = time.time()
-        gateway.start_video_capture()
-        self._capture_active = True
+        overlay_hidden = False
+        try:
+            gateway.set_ui_hidden(True)
+            overlay_hidden = True
+            self._update_recording_metadata(incident, {"ui_hidden_during_capture": True})
+        except IRacingConnectionError as exc:
+            self.status.emit(f"Clip {index}/{total}: could not hide iRacing overlay ({exc}); recording with overlay.")
+            self._update_recording_metadata(incident, {"ui_hidden_during_capture": False, "ui_hide_error": str(exc)})
+        try:
+            gateway.start_video_capture()
+            self._capture_active = True
+        except Exception:
+            if overlay_hidden:
+                try:
+                    gateway.set_ui_hidden(False)
+                except Exception:
+                    pass
+            raise
         reached_end = False
         handoff_result: dict[str, object] = {}
         try:
@@ -788,6 +835,14 @@ class NativeRecorder(QThread):
             except Exception:
                 play_start_frame = start_frame
             samples: list = []
+            camera_reapply = None
+            if self.auto_camera and camera_plan is None and incident.car_idx is not None and incident.car_idx >= 0:
+                def camera_reapply() -> None:
+                    try:
+                        gateway.set_car_camera(incident.car_idx, self.camera_group, self.camera_index)
+                    except Exception:
+                        pass
+
             reached_end, handoff_result = self._wait_for_end_frame(
                 gateway,
                 end_frame,
@@ -798,6 +853,7 @@ class NativeRecorder(QThread):
                 samples=samples,
                 driver_names=self._driver_names,
                 incident=incident,
+                camera_reapply=camera_reapply,
             )
             incident.metadata["capture_started_at"] = capture_started_at
             incident.metadata["play_start_frame"] = play_start_frame
@@ -812,6 +868,11 @@ class NativeRecorder(QThread):
                 if self._capture_active:
                     gateway.end_video_capture()
                     self._capture_active = False
+                if overlay_hidden:
+                    try:
+                        gateway.set_ui_hidden(False)
+                    except Exception as exc:
+                        self.status.emit(f"Clip {index}/{total}: could not restore iRacing overlay: {exc}")
 
         if handoff_result:
             camera_execution.update(handoff_result)

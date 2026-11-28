@@ -157,6 +157,81 @@ class IRacingGateway:
     def driver_name(car_idx: int | None, names: dict[int, str] | None = None) -> str:
         return driver_name(car_idx, names)
 
+    @staticmethod
+    def _session_entry_field(entry: Any, *names: str) -> Any:
+        for name in names:
+            if isinstance(entry, dict):
+                value = entry.get(name)
+            else:
+                value = getattr(entry, name, None)
+            if value is not None:
+                return value
+        return None
+
+    def session_options(self) -> list[dict[str, Any]]:
+        """Return replay sessions from SessionInfo for scan selection UI.
+
+        SessionType is stable for race/practice/qualify classification, while
+        SessionName often distinguishes heats/features. Missing/unparseable info
+        returns an empty list so callers can fail open.
+        """
+
+        try:
+            info = self.value("SessionInfo", None)
+        except Exception:
+            return []
+        if not info:
+            return []
+
+        sessions = info.get("Sessions") if isinstance(info, dict) else getattr(info, "Sessions", None)
+        if not isinstance(sessions, (list, tuple)):
+            return []
+
+        options: list[dict[str, Any]] = []
+        for index, entry in enumerate(sessions):
+            raw_num = self._session_entry_field(entry, "SessionNum", "SessionNumber", "SessionID")
+            raw_type = self._session_entry_field(entry, "SessionType")
+            raw_name = self._session_entry_field(entry, "SessionName", "SessionSubType")
+            try:
+                session_num = int(raw_num) if raw_num is not None else index
+            except (TypeError, ValueError):
+                session_num = index
+            session_type = str(raw_type).strip() if raw_type is not None else ""
+            session_name = str(raw_name).strip() if raw_name is not None else ""
+            label_base = session_name or session_type or f"Session {session_num}"
+            options.append(
+                {
+                    "num": session_num,
+                    "session_type": session_type,
+                    "session_name": session_name,
+                    "label": f"{label_base} (S{session_num})",
+                }
+            )
+        return options
+
+    @staticmethod
+    def default_scan_session_nums(options: list[dict[str, Any]]) -> set[int]:
+        race_nums: set[int] = set()
+        for option in options:
+            try:
+                num = int(option.get("num"))
+            except (TypeError, ValueError):
+                continue
+            session_type = str(option.get("session_type", "") or "")
+            session_name = str(option.get("session_name", "") or "")
+            combined = f"{session_type} {session_name}".lower()
+            if "race" in combined or "heat" in combined or "feature" in combined:
+                race_nums.add(num)
+        if race_nums:
+            return race_nums
+        nums: set[int] = set()
+        for option in options:
+            try:
+                nums.add(int(option.get("num")))
+            except (TypeError, ValueError):
+                continue
+        return nums
+
     def session_types(self) -> dict[int, str]:
         """Map replay session numbers to session type names.
 
@@ -164,6 +239,20 @@ class IRacingGateway:
         same __getitem__ path as telemetry vars. Missing/unparseable info
         returns an empty map so callers can fail open.
         """
+
+        options = self.session_options()
+        if options:
+            types: dict[int, str] = {}
+            for option in options:
+                try:
+                    num = int(option.get("num"))
+                except (TypeError, ValueError):
+                    continue
+                name = str(option.get("session_type") or option.get("session_name") or "").strip()
+                if name:
+                    types[num] = name
+            if types:
+                return types
 
         try:
             info = self.value("SessionInfo", None)
@@ -180,7 +269,7 @@ class IRacingGateway:
         if not isinstance(sessions, (list, tuple)):
             return {}
 
-        types: dict[int, str] = {}
+        types = {}
         for index, entry in enumerate(sessions):
             if isinstance(entry, dict):
                 raw_num = entry.get("SessionNum", entry.get("SessionNumber", index))
@@ -418,6 +507,12 @@ class IRacingGateway:
             self._constant("RpySrchMode", "next_incident", 9),
         )
 
+    def next_session(self) -> None:
+        self._command(
+            "replay_search",
+            self._constant("RpySrchMode", "next_session", 7),
+        )
+
     def set_incident_camera(self, group: int = 1, camera: int = 0) -> None:
         # pyirsdk packs var1 as (var1 << 16) with no 16-bit mask. csMode values
         # like at_incident are negative (-3), so pass the masked 16-bit value to
@@ -443,18 +538,21 @@ class IRacingGateway:
             max(0, int(camera)),
         )
 
-    def set_auto_shot(self, enabled: bool) -> None:
-        """Turn only the auto-shot bit on or off, preserving all other flags.
-
-        Read the telemetry variable ``CamCameraState``; the ``CameraState``
-        enum class is not a telemetry reading and would yield only the single
-        flag, clearing every other camera bit.
-        """
-
-        flag = self._constant("CameraState", "use_auto_shot_selection", 0x0010) & 0xFFFF
+    def _set_camera_state_flag(self, flag_name: str, enabled: bool, fallback: int) -> None:
+        flag = self._constant("CameraState", flag_name, fallback) & 0xFFFF
         state = self._as_int(self.value("CamCameraState", 0)) & 0xFFFF
         new_state = (state | flag) if enabled else (state & ~flag)
         self._command("cam_set_state", new_state & 0xFFFF)
+
+    def set_auto_shot(self, enabled: bool) -> None:
+        """Turn only the auto-shot bit on or off, preserving all other flags."""
+
+        self._set_camera_state_flag("use_auto_shot_selection", enabled, 0x0010)
+
+    def set_ui_hidden(self, hidden: bool) -> None:
+        """Hide/show iRacing's in-game UI overlay, preserving other camera state bits."""
+
+        self._set_camera_state_flag("ui_hidden", hidden, 0x0008)
 
     def set_camera_state(self, state: int) -> None:
         """Restore a previously captured full camera state."""
@@ -695,6 +793,15 @@ class PreflightWorker(QThread):
                 camera_groups = gateway.camera_groups()
             except Exception:
                 camera_groups = []
+            sessions: list[dict[str, Any]] = []
+            try:
+                session_options = getattr(gateway, "session_options", None)
+                if callable(session_options):
+                    raw_sessions = session_options()
+                    if isinstance(raw_sessions, list):
+                        sessions = [s for s in raw_sessions if isinstance(s, dict)]
+            except Exception:
+                sessions = []
             report = {
                 "connected": True,
                 "replay_loaded": state.has_replay,
@@ -709,6 +816,7 @@ class PreflightWorker(QThread):
                 "vidcap_enabled": _optional_bool(gateway, "vidcap_enabled", True),
                 "vidcap_active": _optional_bool(gateway, "vidcap_active", False),
                 "camera_groups": camera_groups,
+                "sessions": sessions,
             }
             if not report["vidcap_enabled"]:
                 self.status.emit(
@@ -784,7 +892,8 @@ class OfficialIncidentScanner(QThread):
 
     def __init__(self, max_incidents: int = 2000, command_timeout: float = 8.0, parent=None,
                  gateway_factory: Callable[[], IRacingGateway] = IRacingGateway,
-                 no_progress_timeout: float = 4.0):
+                 no_progress_timeout: float = 4.0,
+                 selected_session_nums: set[int] | None = None):
         super().__init__(parent)
         self.max_incidents = max(1, int(max_incidents))
         self.command_timeout = max(1.0, float(command_timeout))
@@ -792,6 +901,9 @@ class OfficialIncidentScanner(QThread):
         # a full command timeout so a repeated marker does not stall the scan.
         self.no_progress_timeout = max(1.0, float(no_progress_timeout))
         self.gateway_factory = gateway_factory
+        self.selected_session_nums = (
+            None if selected_session_nums is None else {int(n) for n in selected_session_nums}
+        )
         self._stop = False
 
     def stop(self) -> None:
@@ -919,6 +1031,43 @@ class OfficialIncidentScanner(QThread):
                     return
                 raise IRacingConnectionError("Timed out while seeking to the beginning of the replay.")
 
+            explicit_sessions = self.selected_session_nums is not None
+
+            # When scanning a subset of sessions, jump to the first selected session
+            # to avoid traversing the whole replay tape from frame 0.
+            start_session_num: int | None = None
+            if explicit_sessions and (self.selected_session_nums or set()):
+                start_session_num = min(self.selected_session_nums)
+                current_session = at_start.session_num
+                next_session = getattr(gateway, "next_session", None)
+                if callable(next_session) and current_session != start_session_num:
+                    hops = 0
+                    while current_session != start_session_num and hops < 64 and not self._stop:
+                        prev_frame = gateway.replay_state().frame
+                        prev_session = current_session
+                        try:
+                            next_session()
+                        except IRacingConnectionError:
+                            break
+                        moved = self._wait_for_next_frame(gateway, prev_frame, timeout=3.0)
+                        if moved is None:
+                            break
+                        current_session = moved.session_num
+                        if current_session == prev_session:
+                            break
+                        if current_session > start_session_num:
+                            # next_session skipped target (e.g. empty session); fall back
+                            # to scanning from here and rely on session filter.
+                            break
+                        hops += 1
+                at_start = gateway.replay_state()
+                if at_start.session_num == start_session_num:
+                    self.status.emit(f"Starting scan at session S{start_session_num}.")
+                else:
+                    self.status.emit(
+                        f"Could not jump exactly to session S{start_session_num}; scanning from current replay position with session filter."
+                    )
+
             # DriverInfo/SessionInfo are parsed from session YAML and can be
             # empty immediately after connecting. The seek above gives them
             # time to load, so retry before scanning/attributing.
@@ -943,16 +1092,46 @@ class OfficialIncidentScanner(QThread):
                 ):
                     break
                 time.sleep(0.1)
-            ignored_sessions = {
-                num for num, name in session_types.items()
-                if IRacingGateway.is_practice_or_qualifying_session(name)
-            }
-            if ignored_sessions:
-                ignored_names = ", ".join(
-                    f"S{num} {session_types.get(num, '')}".strip()
-                    for num in sorted(ignored_sessions)
-                )
-                self.status.emit(f"Ignoring practice/qualifying sessions: {ignored_names}.")
+            session_options = []
+            options_method = getattr(gateway, "session_options", None)
+            if callable(options_method):
+                try:
+                    raw_options = options_method()
+                    if isinstance(raw_options, list):
+                        session_options = [opt for opt in raw_options if isinstance(opt, dict)]
+                except Exception:
+                    session_options = []
+
+            explicit_sessions = self.selected_session_nums is not None
+            if explicit_sessions:
+                selected = self.selected_session_nums or set()
+                if not selected:
+                    self.status.emit("No sessions selected for official incident scan.")
+                    ended_normally = True
+                    return
+                selected_labels = []
+                for option in session_options:
+                    try:
+                        num = int(option.get("num"))
+                    except (TypeError, ValueError):
+                        continue
+                    if num in selected:
+                        selected_labels.append(str(option.get("label") or f"S{num}"))
+                if not selected_labels:
+                    selected_labels = [f"S{num}" for num in sorted(selected)]
+                self.status.emit(f"Scanning sessions: {', '.join(selected_labels)}.")
+                ignored_sessions: set[int] = set()
+            else:
+                ignored_sessions = {
+                    num for num, name in session_types.items()
+                    if IRacingGateway.is_practice_or_qualifying_session(name)
+                }
+                if ignored_sessions:
+                    ignored_names = ", ".join(
+                        f"S{num} {session_types.get(num, '')}".strip()
+                        for num in sorted(ignored_sessions)
+                    )
+                    self.status.emit(f"Ignoring practice/qualifying sessions: {ignored_names}.")
 
             last_frame = at_start.frame
             seen_frames: set[int] = set()
@@ -1007,7 +1186,10 @@ class OfficialIncidentScanner(QThread):
                 if state.frame in seen_frames:
                     continue
                 seen_frames.add(state.frame)
-                if state.session_num in ignored_sessions:
+                if explicit_sessions:
+                    if state.session_num not in (self.selected_session_nums or set()):
+                        continue
+                elif state.session_num in ignored_sessions:
                     continue
 
                 try:
@@ -1167,13 +1349,17 @@ class SDKScanner(QThread):
 
     def __init__(self, poll_hz: int = 15, parent=None, *, seek_to_start: bool = False,
                  playback_speed: int | None = None, restore_position: bool = False,
-                 gateway_factory: Callable[[], IRacingGateway] = IRacingGateway):
+                 gateway_factory: Callable[[], IRacingGateway] = IRacingGateway,
+                 selected_session_nums: set[int] | None = None):
         super().__init__(parent)
         self.poll_hz = max(1, int(poll_hz))
         self.seek_to_start = seek_to_start
         self.playback_speed = playback_speed
         self.restore_position = restore_position
         self.gateway_factory = gateway_factory
+        self.selected_session_nums = (
+            None if selected_session_nums is None else {int(n) for n in selected_session_nums}
+        )
         self._stop = False
 
     def stop(self) -> None:
@@ -1191,22 +1377,75 @@ class SDKScanner(QThread):
 
             if self.seek_to_start:
                 gateway.pause()
-                gateway.seek_absolute_frame(0)
-                if wait_for_frame(gateway, 0, stop_requested=lambda: self._stop) is None:
-                    raise IRacingConnectionError("Timed out while seeking to the beginning of the replay.")
+                target_frame = 0
+                if self.selected_session_nums:
+                    start_session_num = min(self.selected_session_nums)
+                    gateway.seek_absolute_frame(0)
+                    if wait_for_frame(gateway, 0, stop_requested=lambda: self._stop) is None:
+                        raise IRacingConnectionError("Timed out while seeking to the beginning of the replay.")
+                    current_session = gateway.replay_state().session_num
+                    next_session = getattr(gateway, "next_session", None)
+                    if callable(next_session) and current_session != start_session_num:
+                        hops = 0
+                        while current_session != start_session_num and hops < 64 and not self._stop:
+                            prev_frame = gateway.replay_state().frame
+                            prev_session = current_session
+                            try:
+                                next_session()
+                            except IRacingConnectionError:
+                                break
+                            moved_state = None
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and not self._stop:
+                                st = gateway.replay_state()
+                                if st.frame > prev_frame or st.session_num != prev_session:
+                                    moved_state = st
+                                    break
+                                time.sleep(0.05)
+                            if moved_state is None:
+                                break
+                            current_session = moved_state.session_num
+                            if current_session == prev_session:
+                                break
+                            if current_session > start_session_num:
+                                break
+                            hops += 1
+                    target_frame = gateway.replay_state().frame
+                    at_session = gateway.replay_state().session_num
+                    if at_session == start_session_num:
+                        self.status.emit(f"Starting telemetry scan at session S{start_session_num}.")
+                    else:
+                        self.status.emit(
+                            f"Could not jump exactly to session S{start_session_num}; scanning from current replay position with session filter."
+                        )
+                    # Already positioned by next_session hops; avoid an extra absolute
+                    # seek which can jump to an unexpected replay position on some tapes.
+                else:
+                    gateway.seek_absolute_frame(target_frame)
+                    if wait_for_frame(gateway, target_frame, timeout=8.0, tolerance=0,
+                                      stop_requested=lambda: self._stop) is None:
+                        raise IRacingConnectionError("Timed out while seeking to the beginning of the replay.")
             if self.playback_speed is not None:
                 gateway.play(self.playback_speed)
-            self.status.emit("Sampling replay telemetry…")
+            if self.selected_session_nums is not None:
+                if not self.selected_session_nums:
+                    self.status.emit("No sessions selected for telemetry hint scan.")
+                    return
+                self.status.emit("Sampling replay telemetry for selected sessions…")
+            else:
+                self.status.emit("Sampling replay telemetry…")
 
             last_frame: int | None = None
             no_progress = 0
+            zero_end_polls = 0
             while not self._stop:
                 if not gateway.is_connected:
                     raise IRacingConnectionError("Lost connection to iRacing.")
                 sample = gateway.telemetry_sample()
-                self.sample_ready.emit(sample)
+                if self.selected_session_nums is None or sample.replay_session_num in self.selected_session_nums:
+                    self.sample_ready.emit(sample)
 
-                if sample.frame_end == 0 and sample.frame > 0:
+                if sample.frame_end > 0 and sample.frame >= sample.frame_end - 1:
                     self.status.emit("Reached end of replay.")
                     break
                 if last_frame is not None and sample.frame == last_frame:
@@ -1244,7 +1483,8 @@ class TelemetryHintScanner(SDKScanner):
     """Scan a replay from the start for optional non-official candidate events."""
 
     def __init__(self, poll_hz: int = 20, playback_speed: int = 1, parent=None,
-                 gateway_factory: Callable[[], IRacingGateway] = IRacingGateway):
+                 gateway_factory: Callable[[], IRacingGateway] = IRacingGateway,
+                 selected_session_nums: set[int] | None = None):
         super().__init__(
             poll_hz=poll_hz,
             parent=parent,
@@ -1252,4 +1492,5 @@ class TelemetryHintScanner(SDKScanner):
             playback_speed=max(1, int(playback_speed)),
             restore_position=True,
             gateway_factory=gateway_factory,
+            selected_session_nums=selected_session_nums,
         )

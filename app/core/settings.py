@@ -136,6 +136,11 @@ class AppSettings:
         "offtrack": True,
         "near_miss": False,
     })
+    # Session scope for official marker scans and optional telemetry hints.
+    # "race_only" selects race sessions from live SessionInfo; "all" selects all;
+    # "custom" restores scan_session_nums against currently available sessions.
+    scan_sessions_mode: str = "race_only"
+    scan_session_nums: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -164,6 +169,18 @@ class AppSettings:
         handoff = text("race_start_handoff", defaults.race_start_handoff)
         if handoff not in {"incident_auto_shot", "none"}:
             handoff = defaults.race_start_handoff
+
+        scan_sessions_mode = text("scan_sessions_mode", defaults.scan_sessions_mode)
+        if scan_sessions_mode not in {"race_only", "all", "custom"}:
+            scan_sessions_mode = defaults.scan_sessions_mode
+        raw_scan_nums = value.get("scan_session_nums", defaults.scan_session_nums)
+        scan_session_nums: list[int] = []
+        if isinstance(raw_scan_nums, list):
+            for item in raw_scan_nums:
+                try:
+                    scan_session_nums.append(int(item))
+                except (TypeError, ValueError):
+                    continue
 
         known = {
             "pre_roll": number("pre_roll", defaults.pre_roll, 0.0, 60.0),
@@ -216,6 +233,8 @@ class AppSettings:
             "overlay_width": number("overlay_width", defaults.overlay_width, 0, 7680, integer=True),
             "overlay_height": number("overlay_height", defaults.overlay_height, 0, 4320, integer=True),
             "overlay_fps": number("overlay_fps", defaults.overlay_fps, 0, 240, integer=True),
+            "scan_sessions_mode": scan_sessions_mode,
+            "scan_session_nums": scan_session_nums,
         }
         filters = defaults.filters.copy()
         if isinstance(value.get("filters"), dict):
