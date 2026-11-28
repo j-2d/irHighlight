@@ -538,6 +538,75 @@ def wait_for_frame(
     return None
 
 
+def wait_until_paused(
+    gateway: IRacingGateway,
+    *,
+    timeout: float = 2.0,
+    stop_requested: Callable[[], bool] | None = None,
+) -> ReplayState | None:
+    """Issue pause and verify the replay actually stopped advancing."""
+
+    if stop_requested and stop_requested():
+        return None
+    state = gateway.replay_state()
+    if not state.is_playing:
+        return state
+    gateway.pause()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if stop_requested and stop_requested():
+            return None
+        state = gateway.replay_state()
+        if not state.is_playing:
+            return state
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def wait_for_seek(
+    gateway: IRacingGateway,
+    target_frame: int,
+    *,
+    timeout: float = 12.0,
+    tolerance: int = 2,
+    nearby_tolerance: int = 60,
+    settle_seconds: float = 0.5,
+    stop_requested: Callable[[], bool] | None = None,
+) -> ReplayState | None:
+    """Wait for a seek, accepting a nearby frame only after it settles.
+
+    iRacing sometimes clamps a seek forward to the first frame of the next
+    session. A nearby frame after the target that stays put is a legitimate
+    landing; one that keeps moving is a slow seek that may still reach the
+    requested frame. A frame behind the target is not accepted: that usually
+    means the seek was dropped and the play head simply stayed put.
+    """
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    nearby_frame: int | None = None
+    nearby_since: float | None = None
+    while True:
+        if stop_requested and stop_requested():
+            return None
+        state = gateway.replay_state()
+        offset = abs(state.frame - target_frame)
+        if offset <= tolerance:
+            return state
+        if not state.is_playing and 0 < state.frame - target_frame <= nearby_tolerance:
+            if state.frame != nearby_frame:
+                nearby_frame = state.frame
+                nearby_since = time.monotonic()
+            elif nearby_since is not None and time.monotonic() - nearby_since >= max(0.0, settle_seconds):
+                return state
+        else:
+            nearby_frame = None
+            nearby_since = None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
 class PreflightWorker(QThread):
     status = Signal(str)
     checked = Signal(object)

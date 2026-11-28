@@ -11,9 +11,15 @@ from types import SimpleNamespace
 from PySide6.QtCore import QThread, Signal
 
 from .ffmpeg import find_ffmpeg
-from .models import ClipOverlay, Incident, RenderPlan
+from .models import ClipOverlay, Incident, RenderPlan, ReplayState
 from .overlay_renderer import OverlayRenderer
-from .sdk_client import IRacingConnectionError, IRacingGateway, wait_for_frame
+from .sdk_client import (
+    IRacingConnectionError,
+    IRacingGateway,
+    wait_for_frame,
+    wait_for_seek,
+    wait_until_paused,
+)
 from .settings import default_video_dir, legacy_video_dir, same_path
 from .standings import StandingsSampler
 
@@ -143,6 +149,8 @@ class NativeRecorder(QThread):
         overlay_width: int = 0,
         overlay_height: int = 0,
         overlay_fps: int = 0,
+        seek_timeout: float = 12.0,
+        seek_attempts: int = 3,
     ):
         super().__init__(parent)
         self.incidents = incidents
@@ -155,6 +163,10 @@ class NativeRecorder(QThread):
         self.camera_group = max(1, int(camera_group))
         self.camera_index = max(0, int(camera_index))
         self.settle_seconds = max(0.0, float(settle_seconds))
+        # Keep a small floor so timeout paths stay testable without allowing
+        # a zero or negative wait.
+        self.seek_timeout = max(0.1, float(seek_timeout))
+        self.seek_attempts = max(1, int(seek_attempts))
         self.gateway_factory = gateway_factory
         # Overlays default off for callers that only expect native clips. The
         # GUI passes every field from AppSettings explicitly.
@@ -234,6 +246,89 @@ class NativeRecorder(QThread):
         # Compatibility for events saved by the pre-frame MVP. The UI labels
         # these as approximate because session time can reset between sessions.
         return max(0, round(incident.time * 60))
+
+    @staticmethod
+    def _update_recording_metadata(incident: Incident, values: dict[str, object]) -> None:
+        if not isinstance(incident.metadata.get("recording"), dict):
+            incident.metadata["recording"] = {}
+        incident.metadata["recording"].update(values)
+
+    def _seek_and_wait(
+        self,
+        gateway: IRacingGateway,
+        target_frame: int,
+        index: int,
+        total: int,
+        failure_message: str,
+        label: str | None = None,
+    ) -> ReplayState | None:
+        """Seek with bounded retries, tolerating a settled late landing.
+
+        A broadcast can be dropped, but it can also still be in progress when
+        the wait expires. Re-sending over a moving play head can retarget that
+        seek, so only re-broadcast once the head has stopped.
+        """
+
+        prefix = label or f"Clip {index}/{total}"
+        last_state: ReplayState | None = None
+        deadline = time.monotonic() + self.seek_timeout * self.seek_attempts
+        resend = True
+        for attempt in range(1, self.seek_attempts + 1):
+            if self._stop:
+                return None
+            try:
+                before = gateway.replay_state()
+                last_state = before
+            except Exception:
+                before = None
+            broadcast_sent = resend
+            if resend:
+                gateway.seek_absolute_frame(target_frame)
+            remaining = max(0.1, deadline - time.monotonic())
+            # Each attempt gets a full seek window; otherwise a slow first seek
+            # would consume the whole retry budget and leave no room to recover.
+            attempt_timeout = min(self.seek_timeout, remaining)
+            state = wait_for_seek(
+                gateway,
+                target_frame,
+                timeout=attempt_timeout,
+                stop_requested=lambda: self._stop,
+            )
+            if state is not None:
+                offset = abs(state.frame - target_frame)
+                # An inexact landing equal to the pre-seek frame means the
+                # broadcast was dropped and the play head simply stayed put.
+                if offset <= 2 or not broadcast_sent or before is None or state.frame != before.frame:
+                    if offset > 2:
+                        self.status.emit(
+                            f"{prefix}: seek settled at frame {state.frame:,} "
+                            f"instead of target {target_frame:,}."
+                        )
+                    return state
+            if self._stop:
+                return None
+            try:
+                last_state = gateway.replay_state()
+            except Exception:
+                last_state = None
+            # A moving head still has a seek in progress; keep waiting without
+            # issuing another broadcast over it.
+            if before is None or last_state is None:
+                # An unreadable sample is not evidence of a stalled seek; keep
+                # waiting instead of broadcasting over a possibly moving head.
+                resend = False
+            else:
+                resend = last_state.frame == before.frame
+            if attempt < self.seek_attempts:
+                verb = "retrying" if resend else "waiting for the seek to settle"
+                self.status.emit(
+                    f"{prefix}: seek to frame {target_frame:,} did not settle; "
+                    f"{verb} ({attempt}/{self.seek_attempts})…"
+                )
+        actual = last_state.frame if last_state is not None else "unknown"
+        raise IRacingConnectionError(
+            f"{failure_message} (target frame {target_frame}, replay at {actual})"
+        )
 
     @staticmethod
     def _safe_component(value: str) -> str:
@@ -467,15 +562,24 @@ class NativeRecorder(QThread):
 
             start_frame = self.broll_start_frame
             end_frame = start_frame + round(self.broll_seconds * 60)
-            gateway.pause()
-            gateway.seek_absolute_frame(start_frame)
-            reached = wait_for_frame(
-                gateway, start_frame, timeout=12.0, stop_requested=lambda: self._stop
-            )
-            if reached is None:
+            paused = wait_until_paused(gateway, stop_requested=lambda: self._stop)
+            if paused is None:
                 if self._stop:
                     return None
-                raise IRacingConnectionError("Timed out while seeking the B-roll start frame.")
+                raise IRacingConnectionError(
+                    "B-roll: the replay is still playing after pause; "
+                    "pause it in iRacing before recording."
+                )
+            reached = self._seek_and_wait(
+                gateway,
+                start_frame,
+                index=1,
+                total=1,
+                failure_message="Timed out while seeking the B-roll start frame.",
+                label="B-roll",
+            )
+            if reached is None:
+                return None
             if self.settle_seconds:
                 time.sleep(self.settle_seconds)
             before = [watcher.snapshot() for watcher, _directory in watchers]
@@ -594,31 +698,52 @@ class NativeRecorder(QThread):
         camera_execution: dict[str, object] = {"plan": camera_plan} if camera_plan else {}
         handoff_frame = self._handoff_trigger_frame(incident, start_frame, end_frame)
 
-        gateway.pause()
+        paused = wait_until_paused(gateway, stop_requested=lambda: self._stop)
+        if paused is None:
+            if self._stop:
+                return None
+            raise IRacingConnectionError(
+                f"Clip {index}/{total}: the replay is still playing after pause; "
+                "pause it in iRacing before recording."
+            )
         # iRacing's special "at incident" camera target is most reliable when
         # selected while the replay head is actually on that marker. Select it
         # there, then rewind to the requested pre-roll without changing focus.
         if camera_plan is None and self.auto_camera and start_frame != event_frame:
-            gateway.seek_absolute_frame(event_frame)
-            at_event = wait_for_frame(
-                gateway, event_frame, timeout=12.0, stop_requested=lambda: self._stop
+            at_event = self._seek_and_wait(
+                gateway,
+                event_frame,
+                index,
+                total,
+                f"Timed out while selecting the camera for clip {index}.",
             )
-            if at_event is None and self._stop:
+            if at_event is None or self._stop:
                 return None
-            if at_event is None:
-                raise IRacingConnectionError(f"Timed out while selecting the camera for clip {index}.")
+            if abs(at_event.frame - event_frame) > 2:
+                self._update_recording_metadata(incident, {
+                    "camera_seek_target_frame": event_frame,
+                    "camera_seek_actual_frame": at_event.frame,
+                    "camera_seek_inexact": True,
+                })
             self._apply_camera(gateway, index, total)
 
-        gateway.seek_absolute_frame(start_frame)
-        reached_start = wait_for_frame(
-            gateway, start_frame, timeout=12.0, stop_requested=lambda: self._stop
+        reached_start = self._seek_and_wait(
+            gateway,
+            start_frame,
+            index,
+            total,
+            f"Timed out while seeking clip {index}.",
         )
-        if reached_start is None and self._stop:
-            return None
         if reached_start is None:
-            raise IRacingConnectionError(f"Timed out while seeking clip {index}.")
+            return None
         if self._stop:
             return None
+        if abs(reached_start.frame - start_frame) > 2:
+            self._update_recording_metadata(incident, {
+                "seek_target_frame": start_frame,
+                "seek_actual_frame": reached_start.frame,
+                "seek_inexact": True,
+            })
 
         if camera_plan is not None:
             camera_execution.update(self._apply_camera_plan_start(gateway, incident, index, total))
@@ -691,9 +816,7 @@ class NativeRecorder(QThread):
         if handoff_result:
             camera_execution.update(handoff_result)
         if camera_execution:
-            incident.metadata.setdefault("recording", {})
-            if isinstance(incident.metadata["recording"], dict):
-                incident.metadata["recording"].update(camera_execution)
+            self._update_recording_metadata(incident, camera_execution)
 
         if not reached_end:
             self.status.emit(f"Clip {index}/{total}: recording stopped early.")

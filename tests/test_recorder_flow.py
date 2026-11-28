@@ -29,6 +29,16 @@ class FakeClock:
         self.now += max(0.0, float(seconds))
 
 
+_real_wait_for_seek = recorder_module.wait_for_seek
+
+
+def fast_wait_for_seek(gateway, target_frame, **kwargs):
+    """Run the real seek helper with a short settle window for fast tests."""
+
+    kwargs["settle_seconds"] = 0.05
+    return _real_wait_for_seek(gateway, target_frame, **kwargs)
+
+
 def connect_scanner(scanner):
     """Connect every scanner signal once and collect emissions for assertions."""
 
@@ -278,6 +288,55 @@ class UnpausableGateway(FakeGateway):
 
     def pause(self) -> None:
         pass
+
+
+class NeverSeekingGateway(FakeGateway):
+    """A dropped seek broadcast: the play head never reaches the target."""
+
+    def __init__(self, video_dir: Path | None = None):
+        super().__init__(incident_frames=[600], video_dir=video_dir)
+        self.seek_attempts: list[int] = []
+
+    def seek_absolute_frame(self, frame: int) -> None:
+        if frame:
+            # The final restore seek targets frame 0 and is not a retry.
+            self.seek_attempts.append(frame)
+        # Deliberately leave self.frame unchanged.
+
+
+class NearbySeekGateway(FakeGateway):
+    """A seek clamped 20 frames late, as at a session boundary or tape end."""
+
+    def __init__(self, video_dir: Path | None = None):
+        super().__init__(incident_frames=[600], video_dir=video_dir)
+        self.seek_attempts: list[int] = []
+
+    def seek_absolute_frame(self, frame: int) -> None:
+        if frame:
+            self.seek_attempts.append(frame)
+            frame += 20
+        super().seek_absolute_frame(frame)
+
+
+class IgnoredPauseGateway(FakeGateway):
+    """The first pause broadcast is ignored during recording."""
+
+    def __init__(self):
+        super().__init__(incident_frames=[600])
+        self.playing = True
+        self.pause_calls = 0
+        self.seek_attempts: list[int] = []
+
+    def pause(self) -> None:
+        self.pause_calls += 1
+        # Only the worker's verification pause is ignored; cleanup can pause.
+        if self.pause_calls > 1:
+            self.playing = False
+
+    def seek_absolute_frame(self, frame: int) -> None:
+        if frame == 600:
+            self.seek_attempts.append(frame)
+        super().seek_absolute_frame(frame)
 
 
 class FallbackStepGateway(FakeGateway):
@@ -883,6 +942,213 @@ class NativeRecorderTests(unittest.TestCase):
             self.assertEqual([], recorder._clips)
             self.assertTrue(any("No new native video file" in line for line in statuses))
             self.assertEqual([], list(video_dir.glob("*")))
+
+    def test_seek_timeout_retries_then_reports_target_and_replay_frames(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = NeverSeekingGateway(video_dir=root / "videos")
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                seek_timeout=0.1, seek_attempts=2,
+            )
+            errors = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.status.connect(statuses.append)
+
+            recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("Timed out while seeking clip 1", errors[0])
+            self.assertIn("target frame 600", errors[0])
+            self.assertIn("replay at 0", errors[0])
+            self.assertEqual(2, len(gateway.seek_attempts))
+            self.assertEqual("Failed", incident.recording_status)
+            self.assertTrue(any("retrying" in line.lower() for line in statuses))
+
+    def test_each_seek_retry_gets_a_full_timeout_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = FakeGateway(video_dir=root / "videos")
+            recorder = NativeRecorder(
+                [], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                seek_timeout=1.5, seek_attempts=3,
+            )
+            timeouts: list[float] = []
+
+            def expiring_wait(gateway, target_frame, **kwargs):
+                timeouts.append(kwargs["timeout"])
+                return None
+
+            with patch.object(recorder_module, "wait_for_seek", expiring_wait):
+                with self.assertRaises(IRacingConnectionError):
+                    recorder._seek_and_wait(
+                        gateway, 600, index=1, total=1,
+                        failure_message="Timed out while seeking clip 1.",
+                    )
+
+            self.assertEqual(3, len(timeouts))
+            self.assertTrue(all(1.4 <= timeout <= 1.5 for timeout in timeouts), timeouts)
+
+    def test_inexact_seek_is_reported_and_recorded_in_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = NearbySeekGateway(video_dir=root / "videos")
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            incident.metadata["recording"] = {"start_camera_applied": True}
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.status.connect(statuses.append)
+
+            with patch.object(recorder_module, "wait_for_seek", fast_wait_for_seek):
+                recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertIsNotNone(incident.output_path)
+            self.assertTrue(any("620" in line and "target 600" in line for line in statuses))
+            recording = incident.metadata["recording"]
+            self.assertEqual(600, recording["seek_target_frame"])
+            self.assertEqual(620, recording["seek_actual_frame"])
+            self.assertTrue(recording["seek_inexact"])
+            # Existing camera metadata must survive the seek metadata update.
+            self.assertTrue(recording["start_camera_applied"])
+
+    def test_replay_that_ignores_pause_fails_before_seeking(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = IgnoredPauseGateway()
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            recorder.error.connect(errors.append)
+
+            original_wait_until_paused = recorder_module.wait_until_paused
+
+            def fast_wait_until_paused(gateway, **kwargs):
+                kwargs["timeout"] = 0.05
+                return original_wait_until_paused(gateway, **kwargs)
+
+            with patch.object(recorder_module, "wait_until_paused", fast_wait_until_paused):
+                recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("replay is still playing", errors[0].lower())
+            self.assertIn("clip 1", errors[0].lower())
+            self.assertEqual([], gateway.seek_attempts)
+            self.assertEqual("Failed", incident.recording_status)
+
+    def test_slow_seek_is_not_rebroadcast_after_the_wait_expires(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = FakeGateway(video_dir=root / "videos")
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                seek_timeout=0.1, seek_attempts=2,
+            )
+            seek_calls: list[int] = []
+            original_seek = gateway.seek_absolute_frame
+
+            def counting_seek(frame: int) -> None:
+                seek_calls.append(frame)
+                original_seek(frame)
+
+            gateway.seek_absolute_frame = counting_seek
+            waits = iter([None, ReplayState(frame=600, frame_end=0, session_time=10.0,
+                                            session_num=0, is_playing=False)])
+
+            def fake_wait(gateway, target_frame, **kwargs):
+                result = next(waits)
+                if result is None:
+                    # The first seek is still moving the play head; a retry
+                    # broadcast would retarget it.
+                    gateway.frame = 300
+                return result
+
+            errors = []
+            recorder.error.connect(errors.append)
+            with patch.object(recorder_module, "wait_for_seek", fake_wait):
+                recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual([600], [frame for frame in seek_calls if frame == 600])
+            self.assertEqual("Recorded", incident.recording_status)
+
+    def test_unchanged_head_ahead_of_target_is_treated_as_a_dropped_seek(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = FakeGateway(video_dir=root / "videos")
+            gateway.frame = 620  # previous clip ended just after this event
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+
+            def dropped_seek(frame: int) -> None:
+                # iRacing ignored the broadcast; the head stays at 620.
+                return None
+
+            gateway.seek_absolute_frame = dropped_seek
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                seek_timeout=0.1, seek_attempts=2,
+            )
+            errors = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.status.connect(statuses.append)
+
+            with patch.object(recorder_module, "wait_for_seek", fast_wait_for_seek):
+                recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("Timed out while seeking clip 1", errors[0])
+            self.assertIn("replay at 620", errors[0])
+            self.assertFalse(any("settled at frame" in line for line in statuses))
+            self.assertEqual("Failed", incident.recording_status)
+
+    def test_inexact_seek_repairs_non_dict_recording_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = NearbySeekGateway(video_dir=root / "videos")
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            incident.metadata["recording"] = "corrupt"
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            recorder.error.connect(errors.append)
+            with patch.object(recorder_module, "wait_for_seek", fast_wait_for_seek):
+                recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertEqual(620, incident.metadata["recording"]["seek_actual_frame"])
 
     def test_stop_during_ffmpeg_terminates_the_child(self):
         with tempfile.TemporaryDirectory() as temporary:
