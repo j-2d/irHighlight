@@ -17,7 +17,7 @@ Windows desktop app for finding incident moments in an iRacing replay and record
 
 The event table lists official replay markers and optional telemetry candidates; select the rows to record. Screenshots use illustrative replay data and can be regenerated with `docs/media/capture_screenshots.py`.
 
-![iRacing Highlight Recorder review window](docs/media/review-window.png)
+![irHighlights review window](docs/media/review-window.png)
 
 Each row shows the replay frame, time, driver, event type, severity, evidence, and recording status.
 
@@ -102,7 +102,7 @@ Selected output directory contents:
 
 ## Camera behavior
 
-By default, the recorder enables iRacing's automatic shot selection and asks iRacing to focus the replay incident camera. Camera group and camera index are exposed as a fallback configuration because camera availability depends on the track/car/replay. Race-start events carry their own far camera and first-corner handoff plan, and the optional B-roll pass saves and restores the camera that was selected before it ran.
+By default, the recorder enables iRacing's automatic shot selection and asks iRacing to focus the replay incident camera. Clips start 4 seconds before and end 2 seconds after each event, and the incident camera group resolves to iRacing's **Chase** group by name (camera index 0) when that group is available. Selecting a named group saves the name and re-resolves it in later sessions; the numeric group is a fallback when that name is unavailable. Camera group and camera index are exposed as a fallback configuration because camera availability depends on the track/car/replay. Race-start events carry their own far camera and first-corner handoff plan, and the optional B-roll pass saves and restores the camera that was selected before it ran.
 
 ## Overlay behavior
 

@@ -59,16 +59,42 @@ def migrate_legacy_video_dir(value: str) -> str:
     return value
 
 
+def resolve_camera_group_number(
+    groups: list[dict[str, object]], name: str, fallback: int
+) -> int:
+    """Resolve a saved camera group name against iRacing's CameraInfo groups.
+
+    Group numbers vary by car and track, so a name is the only stable way to
+    request the same view across sessions. Keep the numeric fallback when the
+    name is absent or the group is not available in the current session.
+    """
+
+    target = str(name or "").strip().casefold()
+    if target:
+        for group in groups:
+            if str(group.get("name") or "").strip().casefold() != target:
+                continue
+            try:
+                return max(1, int(group.get("group_num", 0)))
+            except (TypeError, ValueError):
+                continue
+    try:
+        return max(1, int(fallback))
+    except (TypeError, ValueError):
+        return 1
+
+
 @dataclass
 class AppSettings:
     """User-editable settings persisted outside the application install folder."""
 
-    pre_roll: float = 12.0
-    post_roll: float = 8.0
+    pre_roll: float = 4.0
+    post_roll: float = 2.0
     output_dir: str = field(default_factory=lambda: str(default_output_dir()))
     video_dir: str = field(default_factory=lambda: str(default_video_dir()))
     auto_camera: bool = True
     camera_group: int = 1
+    camera_group_name: str = "Chase"
     camera_index: int = 0
     race_start_enabled: bool = True
     race_start_auto_detect: bool = True
@@ -146,6 +172,7 @@ class AppSettings:
             "video_dir": text("video_dir", defaults.video_dir),
             "auto_camera": boolean("auto_camera", defaults.auto_camera),
             "camera_group": number("camera_group", defaults.camera_group, 1, 99, integer=True),
+            "camera_group_name": text("camera_group_name", defaults.camera_group_name).strip(),
             "camera_index": number("camera_index", defaults.camera_index, 0, 99, integer=True),
             "race_start_enabled": boolean("race_start_enabled", defaults.race_start_enabled),
             "race_start_auto_detect": boolean("race_start_auto_detect", defaults.race_start_auto_detect),

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""One-folder, windowed Windows build for iRacing Highlight Recorder."""
+"""One-folder, windowed Windows build for irHighlights."""
 
 from pathlib import Path
 

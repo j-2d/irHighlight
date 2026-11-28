@@ -377,7 +377,7 @@ class ScanStatusTests(unittest.TestCase):
         with patch.object(main_window_module.QMessageBox, "warning") as warning:
             window._show_error("SDK unavailable")
 
-        warning.assert_called_once_with(window, "iRacing Highlight Recorder", "SDK unavailable")
+        warning.assert_called_once_with(window, "irHighlights", "SDK unavailable")
         self.assertEqual(["ERROR: SDK unavailable"], window.logs)
 
     def test_stop_all_cancels_jump_worker_and_finished_clears_busy_state(self):

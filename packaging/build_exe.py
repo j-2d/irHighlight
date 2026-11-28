@@ -23,13 +23,13 @@ ZIP_PATH = DIST_DIR / "IRacingHighlightRecorder.zip"
 LICENSE_DISTRIBUTIONS = ("PySide6", "shiboken6", "pyirsdk", "PyYAML", "PyInstaller")
 FFMPEG_SOURCE_URL = "https://www.gyan.dev/ffmpeg/builds/"
 
-README_TEXT = """iRacing Highlight Recorder - standalone Windows build
-=====================================================
+README_TEXT = """irHighlights - standalone Windows build
+=======================================
 
 Run IRacingHighlightRecorder.exe from this folder. PyInstaller 6 keeps most DLLs,
 Qt plugins and Python files in the _internal folder; leave _internal beside the
 executable and hand out the whole folder as the app. Settings are stored in
-%APPDATA%\\iRacing Highlight Recorder\\settings.json, not in this folder.
+%APPDATA%\\irHighlights\\settings.json, not in this folder.
 
 Recipient requirements:
 - iRacing installed and running with the replay already loaded. The app cannot
@@ -121,7 +121,7 @@ class BuildError(RuntimeError):
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the standalone Windows IRacingHighlightRecorder app."
+        description="Build the standalone Windows irHighlights app."
     )
     parser.add_argument(
         "--python", default=sys.executable,

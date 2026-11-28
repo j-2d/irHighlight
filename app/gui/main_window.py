@@ -41,9 +41,16 @@ from app.core.sdk_client import (
     TelemetryHintScanner,
 )
 from app.core.race_start import ManualRaceCorner, ManualRaceStart, RaceStartScanner
-from app.core.settings import AppSettings, SettingsStore, default_output_dir, default_video_dir
+from app.core.settings import (
+    AppSettings,
+    SettingsStore,
+    default_output_dir,
+    default_video_dir,
+    resolve_camera_group_number,
+)
 
 HINT_SCAN_PLAYBACK_SPEED = 16
+CAMERA_GROUP_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 def _fetch_driver_names(log=None) -> dict[int, str]:
@@ -157,9 +164,12 @@ class MainWindow(QMainWindow):
         self.camera_group_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.camera_group_combo.setMinimumWidth(220)
         self.camera_group_combo.currentIndexChanged.connect(self._sync_incident_camera_fields)
+        self.camera_group_combo.activated.connect(self._on_incident_group_activated)
+        self.camera_group_combo.editTextChanged.connect(self._on_incident_group_edited)
         self.camera_index = QSpinBox()
         self.camera_index.setRange(0, 99)
         self._camera_groups: list[dict[str, object]] = []
+        self._camera_group_name = ""
         self._set_camera_group_options(self.camera_group_combo, 1)
 
         settings_grid.addWidget(QLabel("Clip timing:"), 0, 0)
@@ -410,7 +420,11 @@ class MainWindow(QMainWindow):
         self.output.setText(settings.output_dir)
         self.video_dir.setText(settings.video_dir)
         self.auto_camera.setChecked(settings.auto_camera)
-        self._set_camera_group_options(self.camera_group_combo, settings.camera_group)
+        self._camera_group_name = settings.camera_group_name
+        self._set_camera_group_options(
+            self.camera_group_combo,
+            resolve_camera_group_number(self._camera_groups, self._camera_group_name, settings.camera_group),
+        )
         self.camera_index.setValue(settings.camera_index)
         self.race_start_enabled.setChecked(settings.race_start_enabled)
         self.race_start_auto_detect.setChecked(settings.race_start_auto_detect)
@@ -450,6 +464,7 @@ class MainWindow(QMainWindow):
             video_dir=self.video_dir.text().strip() or str(default_video_dir()),
             auto_camera=self.auto_camera.isChecked(),
             camera_group=self._camera_group_value(self.camera_group_combo),
+            camera_group_name=self._camera_group_name,
             camera_index=self.camera_index.value(),
             race_start_enabled=self.race_start_enabled.isChecked(),
             race_start_auto_detect=self.race_start_auto_detect.isChecked(),
@@ -546,6 +561,15 @@ class MainWindow(QMainWindow):
                 pass
         return 1
 
+    def _on_incident_group_activated(self, index: int) -> None:
+        name = self.camera_group_combo.itemData(index, CAMERA_GROUP_NAME_ROLE)
+        self._camera_group_name = str(name).strip() if isinstance(name, str) else ""
+
+    def _on_incident_group_edited(self, text: str) -> None:
+        current = self.camera_group_combo.itemText(self.camera_group_combo.currentIndex())
+        if text.strip() != current.strip():
+            self._camera_group_name = ""
+
     def _set_camera_group_options(self, combo: QComboBox, selected_group: int) -> None:
         combo.blockSignals(True)
         combo.clear()
@@ -563,8 +587,10 @@ class MainWindow(QMainWindow):
             name = str(group.get("name") or "").strip()
             label = f"{group_num}: {name}" if name else f"Group {group_num}"
             combo.addItem(label, group_num)
+            combo.setItemData(combo.count() - 1, name, CAMERA_GROUP_NAME_ROLE)
         if selected_group not in seen:
             combo.addItem(f"Group {selected_group} (manual)", selected_group)
+            combo.setItemData(combo.count() - 1, "", CAMERA_GROUP_NAME_ROLE)
         idx = combo.findData(selected_group)
         if idx >= 0:
             combo.setCurrentIndex(idx)
@@ -597,7 +623,12 @@ class MainWindow(QMainWindow):
             )
         normalized.sort(key=lambda item: int(item["group_num"]))
         self._camera_groups = normalized
-        self._set_camera_group_options(self.camera_group_combo, self._camera_group_value(self.camera_group_combo))
+        incident_group = resolve_camera_group_number(
+            normalized,
+            self._camera_group_name,
+            self._camera_group_value(self.camera_group_combo),
+        )
+        self._set_camera_group_options(self.camera_group_combo, incident_group)
         self._set_camera_group_options(
             self.race_start_camera_combo, self._camera_group_value(self.race_start_camera_combo)
         )
