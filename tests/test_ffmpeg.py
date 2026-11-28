@@ -16,7 +16,7 @@ class FindFFmpegTests(unittest.TestCase):
             bundled.write_bytes(b"ffmpeg")
 
             with patch.object(sys, "frozen", True, create=True), \
-                    patch.object(sys, "executable", str(root / "IRacingHighlightRecorder.exe")), \
+                    patch.object(sys, "executable", str(root / "irHighlights.exe")), \
                     patch.object(sys, "_MEIPASS", str(root / "_internal"), create=True), \
                     patch.object(shutil, "which", side_effect=AssertionError("PATH must not be used")):
                 self.assertEqual(bundled.resolve(), Path(find_ffmpeg()).resolve())
@@ -30,7 +30,7 @@ class FindFFmpegTests(unittest.TestCase):
             bundled.write_bytes(b"ffmpeg")
 
             with patch.object(sys, "frozen", True, create=True), \
-                    patch.object(sys, "executable", str(root / "IRacingHighlightRecorder.exe")), \
+                    patch.object(sys, "executable", str(root / "irHighlights.exe")), \
                     patch.object(sys, "_MEIPASS", str(bundle_dir), create=True), \
                     patch.object(shutil, "which", side_effect=AssertionError("PATH must not be used")):
                 self.assertEqual(bundled.resolve(), Path(find_ffmpeg()).resolve())
@@ -41,7 +41,7 @@ class FindFFmpegTests(unittest.TestCase):
             on_path = str(root / "path" / "ffmpeg.exe")
 
             with patch.object(sys, "frozen", True, create=True), \
-                    patch.object(sys, "executable", str(root / "IRacingHighlightRecorder.exe")), \
+                    patch.object(sys, "executable", str(root / "irHighlights.exe")), \
                     patch.object(sys, "_MEIPASS", None, create=True), \
                     patch.object(shutil, "which", return_value=on_path) as which:
                 self.assertEqual(on_path, find_ffmpeg())

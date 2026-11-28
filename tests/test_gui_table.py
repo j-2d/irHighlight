@@ -458,6 +458,7 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(2, self.window._row_by_event_id[later.event_id])
 
     def test_camera_picker_preserves_manual_group(self):
+        self.window._camera_group_name = ""
         self.window._set_camera_group_options(self.window.camera_group_combo, 7)
         self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
         self.window._apply_camera_groups([
@@ -466,6 +467,44 @@ class EventTableTests(unittest.TestCase):
         ])
         self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
         self.assertIn("7: Chase", self.window.camera_group_combo.currentText())
+
+    def test_default_incident_camera_resolves_chase_by_name(self):
+        self.window._camera_group_name = "Chase"
+        self.window._apply_camera_groups([
+            {"group_num": 1, "name": "TV1"},
+            {"group_num": 7, "name": "Chase"},
+            {"group_num": 9, "name": "Far Chase"},
+        ])
+        self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
+        self.assertIn("7: Chase", self.window.camera_group_combo.currentText())
+        self.assertEqual("Chase", self.window._settings_from_ui().camera_group_name)
+        # The resolved group is what _start_recording passes to NativeRecorder.
+        self.assertEqual(7, self.window._settings_from_ui().camera_group)
+        self.assertEqual(1, self.window._camera_group_value(self.window.race_start_camera_combo))
+
+    def test_missing_chase_group_keeps_saved_name(self):
+        self.window._camera_group_name = "Chase"
+        self.window._apply_camera_groups([{"group_num": 1, "name": "TV1"}])
+        self.assertEqual(1, self.window._camera_group_value(self.window.camera_group_combo))
+        self.assertEqual("Chase", self.window._settings_from_ui().camera_group_name)
+
+    def test_user_selection_updates_saved_camera_group_name(self):
+        self.window._camera_group_name = "Chase"
+        self.window._apply_camera_groups([
+            {"group_num": 3, "name": "TV1"},
+            {"group_num": 7, "name": "Chase"},
+        ])
+        combo = self.window.camera_group_combo
+        index = combo.findData(3)
+        combo.setCurrentIndex(index)
+        combo.activated.emit(index)
+        self.assertEqual(3, self.window._camera_group_value(combo))
+        self.assertEqual("TV1", self.window._settings_from_ui().camera_group_name)
+
+    def test_typed_group_clears_saved_name(self):
+        self.window._camera_group_name = "Chase"
+        self.window.camera_group_combo.editTextChanged.emit("12")
+        self.assertEqual("", self.window._camera_group_name)
 
     def test_hint_evidence_shows_its_description(self):
         hint = Incident(

@@ -14,22 +14,22 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SPEC_PATH = PROJECT_ROOT / "packaging" / "IRacingHighlightRecorder.spec"
+SPEC_PATH = PROJECT_ROOT / "packaging" / "irHighlights.spec"
 BUILD_DIR = PROJECT_ROOT / "build"
 DIST_DIR = PROJECT_ROOT / "dist"
-APP_DIR = DIST_DIR / "IRacingHighlightRecorder"
-EXE_PATH = APP_DIR / "IRacingHighlightRecorder.exe"
-ZIP_PATH = DIST_DIR / "IRacingHighlightRecorder.zip"
+APP_DIR = DIST_DIR / "irHighlights"
+EXE_PATH = APP_DIR / "irHighlights.exe"
+ZIP_PATH = DIST_DIR / "irHighlights.zip"
 LICENSE_DISTRIBUTIONS = ("PySide6", "shiboken6", "pyirsdk", "PyYAML", "PyInstaller")
 FFMPEG_SOURCE_URL = "https://www.gyan.dev/ffmpeg/builds/"
 
-README_TEXT = """iRacing Highlight Recorder - standalone Windows build
-=====================================================
+README_TEXT = """irHighlights - standalone Windows build
+=======================================
 
-Run IRacingHighlightRecorder.exe from this folder. PyInstaller 6 keeps most DLLs,
+Run irHighlights.exe from this folder. PyInstaller 6 keeps most DLLs,
 Qt plugins and Python files in the _internal folder; leave _internal beside the
 executable and hand out the whole folder as the app. Settings are stored in
-%APPDATA%\\iRacing Highlight Recorder\\settings.json, not in this folder.
+%APPDATA%\\irHighlights\\settings.json, not in this folder.
 
 Recipient requirements:
 - iRacing installed and running with the replay already loaded. The app cannot
@@ -121,7 +121,7 @@ class BuildError(RuntimeError):
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the standalone Windows IRacingHighlightRecorder app."
+        description="Build the standalone Windows irHighlights app."
     )
     parser.add_argument(
         "--python", default=sys.executable,
@@ -139,7 +139,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--zip", action="store_true",
-        help="Also create dist/IRacingHighlightRecorder.zip.",
+        help="Also create dist/irHighlights.zip.",
     )
     return parser.parse_args(argv)
 
@@ -364,7 +364,7 @@ def build(args: argparse.Namespace) -> int:
             except OSError as exc:
                 raise BuildError(
                     f"Could not clean {folder}: {exc}. Close any program using "
-                    "that folder (including a running IRacingHighlightRecorder.exe) "
+                    "that folder (including a running irHighlights.exe) "
                     "and try again."
                 ) from exc
     DIST_DIR.mkdir(parents=True, exist_ok=True)

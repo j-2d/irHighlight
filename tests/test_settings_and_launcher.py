@@ -18,7 +18,9 @@ class SettingsStoreTests(unittest.TestCase):
                 defaults = AppSettings()
                 store = SettingsStore(root / "settings.json")
                 settings = AppSettings(
-                    pre_roll=4.5, filters={"spin": False, "race_start": False}
+                    pre_roll=4.5,
+                    camera_group_name="TV1",
+                    filters={"spin": False, "race_start": False},
                 )
                 store.save(settings)
 
@@ -164,29 +166,46 @@ class SettingsStoreTests(unittest.TestCase):
         profile = Path("C:/Users/tester")
         with patch.dict("os.environ", {"USERPROFILE": str(profile)}):
             self.assertEqual(
-                profile / "OneDrive" / "Videos" / "iRacing Highlights",
+                profile / "OneDrive" / "Videos" / "irHighlights",
                 settings_module.default_output_dir(),
             )
 
-    def test_load_migrates_legacy_output_dir(self):
+    def test_default_settings_path_uses_irhighlights(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.dict("os.environ", {"APPDATA": temporary}):
+                store = SettingsStore()
+        self.assertEqual(Path(temporary) / "irHighlights" / "settings.json", store.path)
+
+    def test_saved_output_dir_is_preserved(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            legacy = root / "Videos" / "iRacing Highlights"
-            current = root / "OneDrive" / "Videos" / "iRacing Highlights"
-            (root / "OneDrive" / "Videos").mkdir(parents=True)
+            saved = str(root / "custom" / "highlights")
             path = root / "settings.json"
-            path.write_text(json.dumps({"output_dir": str(legacy)}), encoding="utf-8")
-            with patch.object(settings_module, "default_output_dir", return_value=current), \
-                    patch.object(settings_module, "legacy_output_dir", return_value=legacy), \
-                    patch.dict("os.environ", {"USERPROFILE": str(root)}):
-                loaded = SettingsStore(path).load()
-        self.assertEqual(str(current), loaded.output_dir)
+            path.write_text(json.dumps({"output_dir": saved}), encoding="utf-8")
+            loaded = SettingsStore(path).load()
+        self.assertEqual(saved, loaded.output_dir)
+
+    def test_defaults_use_short_clips_and_chase_camera(self):
+        settings = AppSettings()
+        self.assertEqual(4.0, settings.pre_roll)
+        self.assertEqual(2.0, settings.post_roll)
+        self.assertEqual("Chase", settings.camera_group_name)
+        self.assertEqual(0, settings.camera_index)
+
+    def test_camera_group_name_resolves_across_group_numbers(self):
+        groups = [
+            {"group_num": 4, "name": "TV1"},
+            {"group_num": 9, "name": "Chase"},
+        ]
+        self.assertEqual(9, settings_module.resolve_camera_group_number(groups, "chase", 1))
+        self.assertEqual(1, settings_module.resolve_camera_group_number(groups, "Far Chase", 1))
 
     def test_invalid_values_are_clamped_to_safe_defaults_or_ranges(self):
         settings = AppSettings.from_dict({
             "pre_roll": "not a number",
             "post_roll": 999,
             "camera_group": -5,
+            "camera_group_name": 42,
             "hint_playback_speed": 99,  # obsolete key from older settings files
             "auto_camera": "yes",
             "race_start_camera_group": 0,
@@ -194,9 +213,10 @@ class SettingsStoreTests(unittest.TestCase):
             "race_start_handoff": "bad",
             "race_start_search_seconds": 9999,
         })
-        self.assertEqual(12.0, settings.pre_roll)
+        self.assertEqual(4.0, settings.pre_roll)
         self.assertEqual(90.0, settings.post_roll)
         self.assertEqual(1, settings.camera_group)
+        self.assertEqual("Chase", settings.camera_group_name)
         self.assertTrue(settings.auto_camera)
         self.assertEqual(1, settings.race_start_camera_group)
         self.assertEqual("heuristic", settings.race_start_corner_mode)
@@ -208,10 +228,10 @@ class SettingsStoreTests(unittest.TestCase):
             ({"pre_roll": -1}, "pre_roll", 0.0),
             ({"pre_roll": 100}, "pre_roll", 60.0),
             ({"pre_roll": "4.5"}, "pre_roll", 4.5),
-            ({"pre_roll": None}, "pre_roll", 12.0),
+            ({"pre_roll": None}, "pre_roll", 4.0),
             ({"post_roll": -3}, "post_roll", 0.0),
             ({"post_roll": 1_000}, "post_roll", 90.0),
-            ({"post_roll": "not a number"}, "post_roll", 8.0),
+            ({"post_roll": "not a number"}, "post_roll", 2.0),
             ({"camera_group": 0}, "camera_group", 1),
             ({"camera_group": 500}, "camera_group", 99),
             ({"camera_group": "not a number"}, "camera_group", 1),

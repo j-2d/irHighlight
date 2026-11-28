@@ -1,4 +1,4 @@
-# iRacing Highlight Recorder
+# irHighlights
 
 Windows desktop app for finding incident moments in an iRacing replay and recording selected highlights with **iRacing's own in-game video recorder**.
 
@@ -17,7 +17,7 @@ Windows desktop app for finding incident moments in an iRacing replay and record
 
 The event table lists official replay markers and optional telemetry candidates; select the rows to record. Screenshots use illustrative replay data and can be regenerated with `docs/media/capture_screenshots.py`.
 
-![iRacing Highlight Recorder review window](docs/media/review-window.png)
+![irHighlights review window](docs/media/review-window.png)
 
 Each row shows the replay frame, time, driver, event type, severity, evidence, and recording status.
 
@@ -67,9 +67,9 @@ python -m pip install pyinstaller==6.22.3
 python packaging/build_exe.py
 ```
 
-`--python PATH` selects a different interpreter; it must have the app's requirements (PySide6, pyirsdk, PyYAML) installed too, not just PyInstaller. `--ffmpeg PATH` bundles a specific `ffmpeg.exe`, and by default the `ffmpeg` on `PATH` is bundled (Scoop shims are resolved to their real target). `--no-ffmpeg` only means nothing is bundled: a recipient who has FFmpeg on `PATH` still gets combined clips, and otherwise the native clips are preserved. `--zip` also creates `dist\IRacingHighlightRecorder.zip`.
+`--python PATH` selects a different interpreter; it must have the app's requirements (PySide6, pyirsdk, PyYAML) installed too, not just PyInstaller. `--ffmpeg PATH` bundles a specific `ffmpeg.exe`, and by default the `ffmpeg` on `PATH` is bundled (Scoop shims are resolved to their real target). `--no-ffmpeg` only means nothing is bundled: a recipient who has FFmpeg on `PATH` still gets combined clips, and otherwise the native clips are preserved. `--zip` also creates `dist\irHighlights.zip`.
 
-Hand out the whole `dist\IRacingHighlightRecorder` folder (including its `_internal\` subfolder) and run `dist\IRacingHighlightRecorder\IRacingHighlightRecorder.exe`. Recipients do not need Python, PySide6, or FFmpeg installed, but they still need iRacing installed and running with the replay loaded, native video capture enabled, and shared-memory telemetry enabled. The folder includes `README.txt`, `THIRD_PARTY_NOTICES.md`, license texts in `licenses\`, and (when FFmpeg is bundled) `FFmpeg-SOURCE-OFFER.txt`.
+Hand out the whole `dist\irHighlights` folder (including its `_internal\` subfolder) and run `dist\irHighlights\irHighlights.exe`. Recipients do not need Python, PySide6, or FFmpeg installed, but they still need iRacing installed and running with the replay loaded, native video capture enabled, and shared-memory telemetry enabled. The folder includes `README.txt`, `THIRD_PARTY_NOTICES.md`, license texts in `licenses\`, and (when FFmpeg is bundled) `FFmpeg-SOURCE-OFFER.txt`.
 
 The **Build Windows exe** GitHub Actions workflow runs the tests and builds the zip only when a new commit is pushed to `main`, publishing it as an Actions artifact. CI builds use `--no-ffmpeg`, so install FFmpeg separately (or put `ffmpeg.exe` beside the exe) to combine clips.
 
@@ -102,7 +102,7 @@ Selected output directory contents:
 
 ## Camera behavior
 
-By default, the recorder enables iRacing's automatic shot selection and asks iRacing to focus the replay incident camera. Camera group and camera index are exposed as a fallback configuration because camera availability depends on the track/car/replay. Race-start events carry their own far camera and first-corner handoff plan, and the optional B-roll pass saves and restores the camera that was selected before it ran.
+By default, the recorder enables iRacing's automatic shot selection and asks iRacing to focus the replay incident camera. Clips start 4 seconds before and end 2 seconds after each event, and the incident camera group resolves to iRacing's **Chase** group by name (camera index 0) when that group is available. Selecting a named group saves the name and re-resolves it in later sessions; the numeric group is a fallback when that name is unavailable. Camera group and camera index are exposed as a fallback configuration because camera availability depends on the track/car/replay. Race-start events carry their own far camera and first-corner handoff plan, and the optional B-roll pass saves and restores the camera that was selected before it ran.
 
 ## Overlay behavior
 
@@ -112,6 +112,6 @@ The B-roll intro is recorded in real time with iRacing's own recorder, so its co
 
 ## Settings and safety
 
-Settings are saved under `%APPDATA%\iRacing Highlight Recorder\settings.json`, not in the application install directory.
+Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory.
 
 This tool sends commands only to iRacing through its supported broadcast interface. It does not use keyboard automation for replay playback or video capture. Still, native capture can consume significant disk, CPU, and GPU resources; test a short replay first.
