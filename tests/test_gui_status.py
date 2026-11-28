@@ -133,7 +133,14 @@ class StubWindow:
 
         self.auto_camera = FakeCheckBox()
         self.camera_group = FakeSpinBox()
+        self.camera_group_combo = FakeWidget()
         self.camera_index = FakeSpinBox()
+        self.race_start_camera_combo = FakeWidget()
+        self.race_start_scan_btn = FakeWidget()
+        self.mark_race_start_btn = FakeWidget()
+        self.mark_race_corner_btn = FakeWidget()
+        self.clear_race_marks_btn = FakeWidget()
+        self.refresh_cameras_btn = FakeWidget()
         self.selected_event = None
         self.incidents = []
         self.logs = []
@@ -143,6 +150,7 @@ class StubWindow:
         self._activity = None
         self.scanner = None
         self.hint_scanner = None
+        self.race_start_scanner = None
         self.jump_worker = None
         self.recorder = None
         self._official_scan_failed = False
@@ -180,6 +188,9 @@ class StubWindow:
 
     def _selected_event(self):
         return self.selected_event
+
+    def _camera_group_value(self, combo):
+        return 1
 
 
 class ScanStatusTests(unittest.TestCase):
