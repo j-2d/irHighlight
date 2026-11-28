@@ -478,6 +478,8 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
         self.assertIn("7: Chase", self.window.camera_group_combo.currentText())
         self.assertEqual("Chase", self.window._settings_from_ui().camera_group_name)
+        # The resolved group is what _start_recording passes to NativeRecorder.
+        self.assertEqual(7, self.window._settings_from_ui().camera_group)
         self.assertEqual(1, self.window._camera_group_value(self.window.race_start_camera_combo))
 
     def test_missing_chase_group_keeps_saved_name(self):

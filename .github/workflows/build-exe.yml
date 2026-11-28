@@ -39,6 +39,6 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: IRacingHighlightRecorder-windows
-          path: dist/IRacingHighlightRecorder.zip
+          name: irHighlights-windows
+          path: dist/irHighlights.zip
           if-no-files-found: error

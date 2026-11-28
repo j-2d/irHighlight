@@ -67,9 +67,9 @@ python -m pip install pyinstaller==6.22.3
 python packaging/build_exe.py
 ```
 
-`--python PATH` selects a different interpreter; it must have the app's requirements (PySide6, pyirsdk, PyYAML) installed too, not just PyInstaller. `--ffmpeg PATH` bundles a specific `ffmpeg.exe`, and by default the `ffmpeg` on `PATH` is bundled (Scoop shims are resolved to their real target). `--no-ffmpeg` only means nothing is bundled: a recipient who has FFmpeg on `PATH` still gets combined clips, and otherwise the native clips are preserved. `--zip` also creates `dist\IRacingHighlightRecorder.zip`.
+`--python PATH` selects a different interpreter; it must have the app's requirements (PySide6, pyirsdk, PyYAML) installed too, not just PyInstaller. `--ffmpeg PATH` bundles a specific `ffmpeg.exe`, and by default the `ffmpeg` on `PATH` is bundled (Scoop shims are resolved to their real target). `--no-ffmpeg` only means nothing is bundled: a recipient who has FFmpeg on `PATH` still gets combined clips, and otherwise the native clips are preserved. `--zip` also creates `dist\irHighlights.zip`.
 
-Hand out the whole `dist\IRacingHighlightRecorder` folder (including its `_internal\` subfolder) and run `dist\IRacingHighlightRecorder\IRacingHighlightRecorder.exe`. Recipients do not need Python, PySide6, or FFmpeg installed, but they still need iRacing installed and running with the replay loaded, native video capture enabled, and shared-memory telemetry enabled. The folder includes `README.txt`, `THIRD_PARTY_NOTICES.md`, license texts in `licenses\`, and (when FFmpeg is bundled) `FFmpeg-SOURCE-OFFER.txt`.
+Hand out the whole `dist\irHighlights` folder (including its `_internal\` subfolder) and run `dist\irHighlights\irHighlights.exe`. Recipients do not need Python, PySide6, or FFmpeg installed, but they still need iRacing installed and running with the replay loaded, native video capture enabled, and shared-memory telemetry enabled. The folder includes `README.txt`, `THIRD_PARTY_NOTICES.md`, license texts in `licenses\`, and (when FFmpeg is bundled) `FFmpeg-SOURCE-OFFER.txt`.
 
 The **Build Windows exe** GitHub Actions workflow runs the tests and builds the zip only when a new commit is pushed to `main`, publishing it as an Actions artifact. CI builds use `--no-ffmpeg`, so install FFmpeg separately (or put `ffmpeg.exe` beside the exe) to combine clips.
 
