@@ -57,6 +57,28 @@ class IncidentDetectorTests(unittest.TestCase):
         event = unnamed.feed(sample(replay_time=11.0, frame=660, player_incidents=2))[0]
         self.assertEqual("", event.driver_name)
 
+    def test_near_miss_hint_records_both_car_indexes(self):
+        detector = IncidentDetector(driver_names={0: "Alice", 1: "Bob"})
+        detector.feed(sample())
+        events = detector.feed(
+            sample(
+                replay_time=11.0,
+                frame=660,
+                car_lap_dist_pct=[0.1000, 0.1002, 0.3, 0.4],
+            )
+        )
+
+        self.assertEqual(1, len(events))
+        event = events[0]
+        self.assertEqual("Near-miss candidate", event.kind)
+        self.assertEqual(0, event.car_idx)
+        self.assertEqual(1, event.car_idx_b)
+        self.assertEqual("Alice", event.driver_name)
+
+        # Other telemetry hints do not acquire a phantom second car.
+        detector.feed(sample(replay_time=20.0, frame=1_200, player_incidents=2))
+        self.assertIsNone(detector.events[-1].car_idx_b)
+
     def test_offtrack_candidate_has_telemetry_source(self):
         detector = IncidentDetector()
         detector.feed(sample())

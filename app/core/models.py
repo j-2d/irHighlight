@@ -62,6 +62,64 @@ class Incident:
     output_path: Optional[str] = None
     driver_name: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Overlay fields. ``driver_name`` is kept for older manifests and for the
+    # camera's driver; ``driver_names`` holds the names burned into a clip.
+    driver_names: list[str] = field(default_factory=list)
+    overlay_title: str = ""
+    lead_changes: list[LeadChange] = field(default_factory=list)
+    # A near-miss can involve a second car; iRacing only reports one camera car.
+    car_idx_b: Optional[int] = None
+    # Set when the user edits the Drivers cell, including when they clear it.
+    # An explicit empty list must not be reseeded from the camera/driver map.
+    drivers_edited: bool = False
 
     def to_dict(self):
         return asdict(self)
+
+
+@dataclass
+class StandingRow:
+    car_idx: int
+    position: int
+    driver_name: str
+    gap_seconds: float = 0.0
+
+
+@dataclass
+class StandingSnapshot:
+    frame: int
+    replay_time: float
+    rows: list[StandingRow] = field(default_factory=list)
+
+
+@dataclass
+class LeadChange:
+    frame: int
+    replay_time: float
+    new_leader_idx: int
+    previous_leader_idx: Optional[int] = None
+    snapshot: Optional[StandingSnapshot] = None
+
+
+@dataclass
+class ClipOverlay:
+    clip_path: str
+    start_frame: int
+    end_frame: int
+    intro_seconds: float = 0.0
+    # Survives the combine step rewriting Incident.output_path, so the renderer
+    # can still find the incident that owns this clip.
+    incident_event_id: str = ""
+    driver_names: list[str] = field(default_factory=list)
+    lead_changes: list[LeadChange] = field(default_factory=list)
+    standing_snapshots: list[StandingSnapshot] = field(default_factory=list)
+
+
+@dataclass
+class RenderPlan:
+    track_name: str
+    event_name: str
+    intro_path: Optional[str]
+    clips: list[ClipOverlay] = field(default_factory=list)
+    ffmpeg_version: str = ""
+    created_at: str = ""

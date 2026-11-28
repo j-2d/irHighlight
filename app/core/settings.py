@@ -97,6 +97,29 @@ class AppSettings:
     race_start_handoff: str = "incident_auto_shot"
     race_start_search_seconds: float = 90.0
 
+    # Overlay settings. Old settings files simply take these defaults. The
+    # existing ``pre_roll`` means replay seconds before an incident; the title
+    # sequence is called "intro"/preroll to keep the two distinct.
+    event_name: str = ""
+    overlay_enabled: bool = True
+    intro_seconds: float = 5.0
+    broll_enabled: bool = True
+    broll_camera_group: int = 1
+    broll_camera_index: int = 0
+    broll_start_frame: int = 0
+    broll_seconds: float = 5.0
+    # Shifts the event/track cues inside the rendered intro (not the B-roll
+    # capture itself); the renderer clamps them to the intro length.
+    broll_time_offset: float = 0.0
+    leaderboard_enabled: bool = True
+    leaderboard_rows: int = 5
+    overlay_font_family: str = "Arial"
+    overlay_fonts_dir: str = ""
+    overlay_time_offset: float = 0.0
+    overlay_width: int = 0
+    overlay_height: int = 0
+    overlay_fps: int = 0
+
     filters: dict[str, bool] = field(default_factory=lambda: {
         "race_start": True,
         "replay_marker": True,
@@ -156,6 +179,35 @@ class AppSettings:
             "race_start_search_seconds": number(
                 "race_start_search_seconds", defaults.race_start_search_seconds, 10.0, 300.0
             ),
+            "event_name": text("event_name", defaults.event_name),
+            "overlay_enabled": boolean("overlay_enabled", defaults.overlay_enabled),
+            "intro_seconds": number("intro_seconds", defaults.intro_seconds, 0.0, 30.0),
+            "broll_enabled": boolean("broll_enabled", defaults.broll_enabled),
+            "broll_camera_group": number(
+                "broll_camera_group", defaults.broll_camera_group, 1, 99, integer=True
+            ),
+            "broll_camera_index": number(
+                "broll_camera_index", defaults.broll_camera_index, 0, 99, integer=True
+            ),
+            "broll_start_frame": number(
+                "broll_start_frame", defaults.broll_start_frame, 0, 10_000_000, integer=True
+            ),
+            "broll_seconds": number("broll_seconds", defaults.broll_seconds, 1.0, 30.0),
+            "broll_time_offset": number(
+                "broll_time_offset", defaults.broll_time_offset, -30.0, 30.0
+            ),
+            "leaderboard_enabled": boolean("leaderboard_enabled", defaults.leaderboard_enabled),
+            "leaderboard_rows": number(
+                "leaderboard_rows", defaults.leaderboard_rows, 3, 12, integer=True
+            ),
+            "overlay_font_family": text("overlay_font_family", defaults.overlay_font_family),
+            "overlay_fonts_dir": text("overlay_fonts_dir", defaults.overlay_fonts_dir),
+            "overlay_time_offset": number(
+                "overlay_time_offset", defaults.overlay_time_offset, -30.0, 30.0
+            ),
+            "overlay_width": number("overlay_width", defaults.overlay_width, 0, 7680, integer=True),
+            "overlay_height": number("overlay_height", defaults.overlay_height, 0, 4320, integer=True),
+            "overlay_fps": number("overlay_fps", defaults.overlay_fps, 0, 240, integer=True),
         }
         filters = defaults.filters.copy()
         if isinstance(value.get("filters"), dict):

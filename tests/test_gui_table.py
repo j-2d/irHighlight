@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from app.core.models import Incident
+from app.core.settings import AppSettings
 from app.gui.main_window import MainWindow
 
 
@@ -72,7 +73,7 @@ class EventTableTests(unittest.TestCase):
             for column in range(self.window.table.columnCount())
         ]
         self.assertEqual(
-            ["Include", "Frame", "Replay time", "Driver", "Type", "Severity", "Evidence", "Status"],
+            ["Include", "Frame", "Replay time", "Drivers", "Type", "Severity", "Evidence", "Status"],
             headers,
         )
 
@@ -87,6 +88,109 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Pending", self.window.table.item(0, 7).text())
         self.assertEqual(event.event_id, self.window.table.item(0, 1).data(Qt.ItemDataRole.UserRole))
         self.assertEqual(8, self.window.table.columnCount())
+
+    def test_drivers_cell_seeds_names_and_is_the_only_editable_cell(self):
+        event = self._marker(driver_names=["Alice", "Bob"], driver_name="Alice", car_idx_b=4)
+        self.window._driver_names = {4: "Carol"}
+        self.window._add_event(event)
+
+        cell = self.window.table.item(0, 3)
+        self.assertEqual("Alice, Bob, Carol", cell.text())
+        self.assertTrue(cell.flags() & Qt.ItemFlag.ItemIsEditable)
+        for column in (1, 2, 4, 5, 6, 7):
+            self.assertFalse(
+                self.window.table.item(0, column).flags() & Qt.ItemFlag.ItemIsEditable,
+                f"column {column} must stay read-only",
+            )
+
+    def test_editing_drivers_cell_persists_without_changing_other_columns(self):
+        event = self._marker(driver_name="Alice")
+        self.window._add_event(event)
+
+        cell = self.window.table.item(0, 3)
+        cell.setText("Alice, Carol")
+        self.assertEqual(["Alice", "Carol"], event.driver_names)
+        self.assertEqual("Alice", event.driver_name)  # camera driver stays intact
+        self.assertEqual("Replay incident marker", self.window.table.item(0, 4).text())
+        self.assertEqual("Pending", self.window.table.item(0, 7).text())
+
+        cell.setText("")
+        self.assertEqual([], event.driver_names)
+        self.assertTrue(event.drivers_edited)
+
+    def test_cleared_drivers_cell_is_not_reseeded(self):
+        event = self._marker(car_idx=3, driver_name="Alice", car_idx_b=4)
+        self.window._driver_names = {3: "Alice", 4: "Carol"}
+        self.window._add_event(event)
+        cell = self.window.table.item(0, 3)
+        self.assertEqual("Alice, Carol", cell.text())
+
+        cell.setText("")
+        self.window._refresh_event_row(event)
+
+        self.assertEqual([], event.driver_names)
+        self.assertTrue(event.drivers_edited)
+        self.assertEqual("", self.window.table.item(0, 3).text())
+
+    def test_refreshing_status_does_not_overwrite_drivers(self):
+        event = self._marker(driver_names=["Alice", "Bob"])
+        self.window._add_event(event)
+
+        event.recording_status = "Recorded"
+        self.window._refresh_event_row(event)
+
+        self.assertEqual("Alice, Bob", self.window.table.item(0, 3).text())
+        self.assertEqual("Recorded", self.window.table.item(0, 7).text())
+
+    def test_blank_driver_names_show_an_empty_editable_cell(self):
+        self.window._add_event(self._marker(driver_name=""))
+        self.assertEqual("", self.window.table.item(0, 3).text())
+
+    def test_overlay_settings_round_trip_through_widgets(self):
+        settings = AppSettings(
+            event_name="Season 4 Final",
+            overlay_enabled=False,
+            intro_seconds=7.5,
+            broll_enabled=True,
+            broll_camera_group=3,
+            broll_camera_index=2,
+            broll_start_frame=120,
+            broll_seconds=9.0,
+            broll_time_offset=-1.25,
+            leaderboard_enabled=False,
+            leaderboard_rows=8,
+            overlay_font_family="Segoe UI",
+            overlay_fonts_dir="C:/Windows/Fonts",
+            overlay_time_offset=0.5,
+            overlay_width=1920,
+            overlay_height=1080,
+            overlay_fps=60,
+        )
+        self.window._apply_settings(settings)
+
+        loaded = self.window._settings_from_ui()
+
+        for name in (
+            "event_name",
+            "overlay_enabled",
+            "intro_seconds",
+            "broll_enabled",
+            "broll_camera_group",
+            "broll_camera_index",
+            "broll_start_frame",
+            "broll_seconds",
+            "broll_time_offset",
+            "leaderboard_enabled",
+            "leaderboard_rows",
+            "overlay_font_family",
+            "overlay_fonts_dir",
+            "overlay_time_offset",
+            "overlay_width",
+            "overlay_height",
+            "overlay_fps",
+        ):
+            with self.subTest(setting=name):
+                self.assertEqual(getattr(settings, name), getattr(loaded, name))
 
     def test_same_uuid_is_never_added_twice(self):
         marker = self._marker()
