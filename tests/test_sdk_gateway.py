@@ -216,6 +216,14 @@ class IRacingGatewayTests(unittest.TestCase):
             {0: "Practice", 1: "Lone Qualify", 2: "Race"},
             self.gateway.session_types(),
         )
+        self.assertEqual(
+            [
+                {"num": 0, "session_type": "Practice", "session_name": "", "label": "Practice (S0)"},
+                {"num": 1, "session_type": "Lone Qualify", "session_name": "", "label": "Lone Qualify (S1)"},
+                {"num": 2, "session_type": "Race", "session_name": "", "label": "Race (S2)"},
+            ],
+            self.gateway.session_options(),
+        )
         self.assertTrue(self.gateway.is_practice_or_qualifying_session("Practice"))
         self.assertTrue(self.gateway.is_practice_or_qualifying_session("Open Qualify"))
         self.assertFalse(self.gateway.is_practice_or_qualifying_session("Race"))
@@ -351,8 +359,8 @@ class ReplayJumpWorkerTests(unittest.TestCase):
             def seek_absolute_frame(self, frame):
                 self.calls.append(("seek", frame))
 
-            def set_incident_auto_camera(self, group, camera):
-                self.calls.append(("auto", group, camera))
+            def set_auto_shot_camera(self, group, camera, car_idx=None):
+                self.calls.append(("auto", group, camera, car_idx))
 
             def set_incident_camera(self, group, camera):
                 self.calls.append(("camera", group, camera))
@@ -379,7 +387,7 @@ class ReplayJumpWorkerTests(unittest.TestCase):
         self.assertEqual(60, done[0].frame)
         self.assertTrue(any("Seeking to frame 60" in line for line in statuses))
         self.assertIn(("seek", 60), gateways[0].calls)
-        self.assertIn(("auto", 1, 0), gateways[0].calls)
+        self.assertIn(("auto", 1, 0, None), gateways[0].calls)
         self.assertTrue(gateways[0].closed)
 
     def test_timeout_emits_an_error_not_done(self):
@@ -473,11 +481,11 @@ class ReplayJumpWorkerTests(unittest.TestCase):
             def seek_absolute_frame(self, frame):
                 return None
 
-            def set_incident_auto_camera(self, group, camera):
+            def set_auto_shot_camera(self, group, camera, car_idx=None):
                 raise IRacingConnectionError("auto-shot unsupported")
 
-            def set_incident_camera(self, group, camera):
-                self.calls.append(("camera", group, camera))
+            def set_car_camera(self, car_idx, group, camera):
+                self.calls.append(("car", car_idx, group, camera))
 
         gateways = []
 
@@ -495,7 +503,7 @@ class ReplayJumpWorkerTests(unittest.TestCase):
         worker.run()
 
         self.assertEqual([], errors)
-        self.assertEqual([("camera", 1, 0)], gateways[0].calls)
+        self.assertEqual([("car", None, 1, 0)], gateways[0].calls)
         self.assertTrue(any("auto-shot camera was unavailable" in line.lower()
                             for line in statuses))
 
@@ -573,6 +581,7 @@ class PreflightWorkerTests(unittest.TestCase):
             "vidcap_enabled": True,
             "vidcap_active": False,
             "camera_groups": camera_groups,
+            "sessions": [],
         }, report)
         self.assertTrue(any("Replay at frame 60" in line for line in statuses))
         self.assertTrue(any("Available disk space" in line for line in statuses))

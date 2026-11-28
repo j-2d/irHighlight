@@ -165,13 +165,18 @@ class CameraCommandTests(unittest.TestCase):
         )
 
     def test_camera_state_and_car_camera_restore_paths(self):
+        self.fake_sdk.latest.values["DriverInfo"] = {
+            "Drivers": [
+                {"CarIdx": 5, "CarNumberRaw": 42, "UserName": "Driver"},
+            ]
+        }
         self.gateway.set_camera_state(0x1234)
         self.gateway.set_car_camera(5, 2, 1)
         self.gateway.set_car_camera(None, 2, 1)
 
         calls = self.fake_sdk.latest.calls
         self.assertIn(("camera_state", 0x1234), calls)
-        self.assertIn(("pos", 5, 2, 1), calls)
+        self.assertIn(("num", 42, 2, 1), calls)
         self.assertIn(("num", 0, 2, 1), calls)
 
     def test_rejected_camera_command_raises_connection_error(self):

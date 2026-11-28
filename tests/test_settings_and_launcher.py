@@ -124,6 +124,8 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(0, loaded.overlay_width)
         self.assertEqual(0, loaded.overlay_height)
         self.assertEqual(0, loaded.overlay_fps)
+        self.assertEqual("race_only", loaded.scan_sessions_mode)
+        self.assertEqual([], loaded.scan_session_nums)
 
     def test_overlay_values_are_clamped_to_supported_ranges(self):
         loaded = AppSettings.from_dict({

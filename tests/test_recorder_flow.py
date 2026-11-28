@@ -112,11 +112,23 @@ class FakeGateway:
             # iRacing leaves the head in place at the final marker.
             self.frame = self.incident_frames[-1] if self.incident_frames else self.frame
 
+    def set_auto_shot_camera(self, group: int = 1, camera: int = 0, car_idx=None) -> None:
+        self.calls.append(("auto_shot", group, camera, car_idx))
+
+    def set_car_camera(self, car_idx, group, camera) -> None:
+        self.calls.append(("car_camera", car_idx, group, camera))
+
+    def set_auto_shot(self, enabled: bool) -> None:
+        self.calls.append(("set_auto_shot", enabled))
+
     def set_incident_auto_camera(self, group: int = 1, camera: int = 0) -> None:
         self.calls.append(("auto_camera", group, camera))
 
     def set_incident_camera(self, group: int = 1, camera: int = 0) -> None:
         self.calls.append(("camera", group, camera))
+
+    def set_ui_hidden(self, hidden: bool) -> None:
+        self.calls.append(("ui_hidden", hidden))
 
     def start_video_capture(self) -> None:
         self.start_calls += 1
@@ -211,7 +223,7 @@ class AutoCameraFailureGateway(FakeGateway):
         super().__init__(video_dir=video_dir)
         self.auto_camera_calls = 0
 
-    def set_incident_auto_camera(self, group: int = 1, camera: int = 0) -> None:
+    def set_car_camera(self, car_idx, group, camera) -> None:
         self.auto_camera_calls += 1
         raise IRacingConnectionError("auto-shot unsupported")
 
@@ -547,6 +559,49 @@ class OfficialIncidentScannerTests(unittest.TestCase):
         self.assertEqual([2], [e.session_num for e in signals.incident_found])
         self.assertTrue(any("Ignoring practice/qualifying" in s for s in signals.status))
 
+    def test_scanner_respects_selected_session_nums(self):
+        class SessionTypeGateway(FakeGateway):
+            def __init__(self):
+                super().__init__(incident_frames=[300, 600, 900, 1200])
+                self.session_by_frame = {300: 0, 600: 1, 900: 2, 1200: 4}
+
+            def replay_state(self) -> ReplayState:
+                state = super().replay_state()
+                return ReplayState(
+                    frame=state.frame,
+                    frame_end=state.frame_end,
+                    session_time=state.session_time,
+                    session_num=self.session_by_frame.get(state.frame, 0),
+                    is_playing=state.is_playing,
+                    camera_car_idx=state.camera_car_idx,
+                )
+
+            def session_types(self):
+                return {0: "Practice", 1: "Open Qualify", 2: "Race", 4: "Race"}
+
+            def session_options(self):
+                return [
+                    {"num": 0, "session_type": "Practice", "session_name": "PRACTICE", "label": "Practice (S0)"},
+                    {"num": 1, "session_type": "Open Qualify", "session_name": "QUALIFY", "label": "Open Qualify (S1)"},
+                    {"num": 2, "session_type": "Race", "session_name": "HEAT 1", "label": "Heat 1 (S2)"},
+                    {"num": 4, "session_type": "Race", "session_name": "FEATURE", "label": "Feature (S4)"},
+                ]
+
+        gateway = SessionTypeGateway()
+        scanner = OfficialIncidentScanner(
+            gateway_factory=lambda: gateway,
+            no_progress_timeout=0.2,
+            selected_session_nums={2, 4},
+        )
+        signals = connect_scanner(scanner)
+
+        scanner.run()
+
+        self.assertEqual([], signals.error)
+        self.assertEqual([900, 1200], [e.frame for e in signals.incident_found])
+        self.assertTrue(any("Scanning sessions" in s for s in signals.status))
+        self.assertFalse(any("Ignoring practice/qualifying" in s for s in signals.status))
+
     def test_scanner_retries_when_search_stalls_at_replay_start(self):
         class StartStallGateway(FakeGateway):
             def __init__(self):
@@ -838,9 +893,9 @@ class NativeRecorderTests(unittest.TestCase):
             recorder.run()
 
             self.assertEqual([], errors)
-            self.assertEqual(1, gateway.auto_camera_calls)
+            self.assertGreaterEqual(gateway.auto_camera_calls, 1)
             self.assertIn(("camera", 1, 0), gateway.calls)
-            self.assertTrue(any("auto-shot unavailable" in line for line in statuses))
+            self.assertTrue(any("car camera unavailable" in line.lower() for line in statuses))
             self.assertEqual("Recorded", incident.recording_status)
             self.assertTrue(Path(incident.output_path).is_file())
 

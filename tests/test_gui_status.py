@@ -69,6 +69,8 @@ class FakeScanner:
 
     def __init__(self, *args, **kwargs):
         self.started = False
+        self.kwargs = kwargs
+        self.selected_session_nums = kwargs.get("selected_session_nums")
 
     def start(self):
         self.started = True
@@ -177,6 +179,8 @@ class StubWindow:
     _jump_error = MainWindow._jump_error
     _jump_finished = MainWindow._jump_finished
     _on_telemetry_sample = MainWindow._on_telemetry_sample
+    _selected_session_nums_for_scan = MainWindow._selected_session_nums_for_scan
+    _selected_scan_session_nums = MainWindow._selected_scan_session_nums
 
     def __init__(self):
         self.connection_status = FakeWidget()
@@ -213,6 +217,10 @@ class StubWindow:
         self.recorder = None
         self._official_scan_failed = False
         self._hint_scan_failed = False
+        self._session_options = []
+        self._session_checkboxes = {}
+        self._scan_sessions_mode = "race_only"
+        self._scan_session_nums = []
 
     def _save_settings(self, announce=True):
         return None
@@ -305,6 +313,7 @@ class ScanStatusTests(unittest.TestCase):
         self.assertEqual(["official"], window.activities)
         self.assertEqual(1, len(scanners))
         self.assertTrue(scanners[0].started)
+        self.assertIsNone(scanners[0].selected_session_nums)
 
     def test_failed_hint_scan_does_not_report_success(self):
         window = StubWindow()
@@ -338,6 +347,7 @@ class ScanStatusTests(unittest.TestCase):
 
         self.assertFalse(window._hint_scan_failed)
         self.assertEqual(16, captured["playback_speed"])
+        self.assertIsNone(captured.get("selected_session_nums"))
         self.assertEqual(1, len(scanners))
         self.assertTrue(scanners[0].started)
 
