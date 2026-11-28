@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.core.models import Incident
@@ -34,21 +35,6 @@ class FakeSpinBox(FakeWidget):
 class FakeCheckBox(FakeWidget):
     def isChecked(self):
         return False
-
-
-class LineEditStub(FakeWidget):
-    """Behaves like QLineEdit, whose text is a method rather than a field."""
-
-    def __init__(self, text=""):
-        super().__init__()
-        del self.text  # expose the text() method instead of FakeWidget's field
-        self._text = text
-
-    def text(self):
-        return self._text
-
-    def setText(self, text):
-        self._text = text
 
 
 class FakeSignal:
@@ -125,6 +111,7 @@ class StubWindow:
     _jump_done = MainWindow._jump_done
     _jump_error = MainWindow._jump_error
     _jump_finished = MainWindow._jump_finished
+    _on_telemetry_sample = MainWindow._on_telemetry_sample
 
     def __init__(self):
         self.connection_status = FakeWidget()
@@ -183,14 +170,17 @@ class StubWindow:
     def _official_progress(self, count, limit):
         return None
 
-    def _on_telemetry_sample(self, sample):
-        return None
-
     def _selected_event(self):
         return self.selected_event
 
     def _camera_group_value(self, combo):
         return 1
+
+
+class ErrorDialogWindow(StubWindow):
+    """StubWindow with the real dialog handler, without constructing Qt widgets."""
+
+    _show_error = MainWindow._show_error
 
 
 class ScanStatusTests(unittest.TestCase):
@@ -230,11 +220,20 @@ class ScanStatusTests(unittest.TestCase):
     def test_official_scan_start_clears_previous_failure(self):
         window = StubWindow()
         window._official_scan_error("SDK unavailable")
-        with patch.object(main_window_module, "OfficialIncidentScanner", FakeScanner):
+        scanners = []
+
+        def scanner_factory(*args, **kwargs):
+            scanner = FakeScanner(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        with patch.object(main_window_module, "OfficialIncidentScanner", scanner_factory):
             window._start_official_scan()
 
         self.assertFalse(window._official_scan_failed)
         self.assertEqual(["official"], window.activities)
+        self.assertEqual(1, len(scanners))
+        self.assertTrue(scanners[0].started)
 
     def test_failed_hint_scan_does_not_report_success(self):
         window = StubWindow()
@@ -255,16 +254,60 @@ class ScanStatusTests(unittest.TestCase):
         window = StubWindow()
         window._hint_scan_error("SDK unavailable")
         captured = {}
+        scanners = []
 
         def scanner_factory(**kwargs):
             captured.update(kwargs)
-            return FakeScanner()
+            scanner = FakeScanner()
+            scanners.append(scanner)
+            return scanner
 
         with patch.object(main_window_module, "TelemetryHintScanner", scanner_factory):
             window._start_hint_scan()
 
         self.assertFalse(window._hint_scan_failed)
         self.assertEqual(16, captured["playback_speed"])
+        self.assertEqual(1, len(scanners))
+        self.assertTrue(scanners[0].started)
+
+    def test_telemetry_sample_updates_replay_progress(self):
+        window = StubWindow()
+        candidate = self._event()
+
+        class DetectorStub:
+            def __init__(self):
+                self.events = []
+                self.fed = False
+
+            def feed(self, sample):
+                if not self.fed:
+                    self.events.append(candidate)
+                    self.fed = True
+                return self.events
+
+        window.detector = DetectorStub()
+        for frame, frame_end, expected in [(25, 75, 25), (60, 40, 60), (1, 2, 33)]:
+            with self.subTest(frame=frame, frame_end=frame_end):
+                window._on_telemetry_sample(
+                    SimpleNamespace(frame=frame, frame_end=frame_end)
+                )
+                self.assertEqual(expected, window.progress.values[-1])
+
+        self.assertEqual([(0, 100)] * 3, window.progress.ranges)
+        self.assertEqual([25, 60, 33], window.progress.values)
+        self.assertEqual([candidate], window.incidents)
+
+        # A sample with no known tape length leaves the last progress intact.
+        window._on_telemetry_sample(SimpleNamespace(frame=0, frame_end=0))
+        self.assertEqual([25, 60, 33], window.progress.values)
+
+    def test_show_error_logs_and_displays_a_warning(self):
+        window = ErrorDialogWindow()
+        with patch.object(main_window_module.QMessageBox, "warning") as warning:
+            window._show_error("SDK unavailable")
+
+        warning.assert_called_once_with(window, "iRacing Highlight Recorder", "SDK unavailable")
+        self.assertEqual(["ERROR: SDK unavailable"], window.logs)
 
     def test_stop_all_cancels_jump_worker_and_finished_clears_busy_state(self):
         window = StubWindow()

@@ -11,23 +11,56 @@ from app.core.settings import AppSettings, SettingsStore
 class SettingsStoreTests(unittest.TestCase):
     def test_round_trip_and_filter_merge(self):
         with tempfile.TemporaryDirectory() as temporary:
-            store = SettingsStore(Path(temporary) / "settings.json")
-            settings = AppSettings(pre_roll=4.5, filters={"spin": False, "race_start": False})
-            store.save(settings)
+            root = Path(temporary)
+            with patch.dict("os.environ", {
+                "USERPROFILE": str(root / "profile"), "APPDATA": str(root)
+            }):
+                defaults = AppSettings()
+                store = SettingsStore(root / "settings.json")
+                settings = AppSettings(
+                    pre_roll=4.5, filters={"spin": False, "race_start": False}
+                )
+                store.save(settings)
 
-            loaded = store.load()
+                loaded = store.load()
 
-        self.assertEqual(4.5, loaded.pre_roll)
-        self.assertFalse(loaded.filters["spin"])
-        self.assertFalse(loaded.filters["race_start"])
-        self.assertIn("replay_marker", loaded.filters)
+                expected = settings.to_dict()
+                expected["filters"] = {**defaults.filters, **settings.filters}
+                self.assertEqual(expected, loaded.to_dict())
+                self.assertEqual(defaults.filters.keys(), loaded.filters.keys())
+                self.assertEqual(4.5, loaded.pre_roll)
+                self.assertEqual(defaults.post_roll, loaded.post_roll)
+                self.assertEqual(defaults.output_dir, loaded.output_dir)
+                self.assertEqual(defaults.video_dir, loaded.video_dir)
+                self.assertFalse(loaded.filters["spin"])
+                self.assertFalse(loaded.filters["race_start"])
+                self.assertTrue(defaults.filters["replay_marker"])
+                self.assertTrue(loaded.filters["replay_marker"])
+                for field_name in (
+                    "race_start_enabled",
+                    "race_start_auto_detect",
+                    "race_start_camera_group",
+                    "race_start_camera_index",
+                    "race_start_corner_mode",
+                    "race_start_handoff",
+                    "race_start_search_seconds",
+                ):
+                    self.assertEqual(
+                        getattr(defaults, field_name), getattr(loaded, field_name)
+                    )
 
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "settings.json"
+            root = Path(temporary)
+            path = root / "settings.json"
             path.write_text("{not JSON", encoding="utf-8")
-            loaded = SettingsStore(path).load()
-        self.assertIsInstance(loaded, AppSettings)
+            with patch.dict("os.environ", {
+                "USERPROFILE": str(root / "profile"), "APPDATA": str(root)
+            }):
+                loaded = SettingsStore(path).load()
+
+                self.assertIsInstance(loaded, AppSettings)
+                self.assertEqual(AppSettings().to_dict(), loaded.to_dict())
 
     def test_default_output_dir_uses_onedrive_videos(self):
         profile = Path("C:/Users/tester")
@@ -50,12 +83,6 @@ class SettingsStoreTests(unittest.TestCase):
                     patch.dict("os.environ", {"USERPROFILE": str(root)}):
                 loaded = SettingsStore(path).load()
         self.assertEqual(str(current), loaded.output_dir)
-        profile = Path("C:/Users/tester")
-        with patch.dict("os.environ", {"USERPROFILE": str(profile)}):
-            self.assertEqual(
-                profile / "OneDrive" / "Videos" / "iRacing Highlights",
-                settings_module.default_output_dir(),
-            )
 
     def test_invalid_values_are_clamped_to_safe_defaults_or_ranges(self):
         settings = AppSettings.from_dict({
@@ -79,6 +106,36 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(300.0, settings.race_start_search_seconds)
         self.assertFalse(hasattr(settings, "hint_playback_speed"))
 
+        cases = [
+            ({"pre_roll": -1}, "pre_roll", 0.0),
+            ({"pre_roll": 100}, "pre_roll", 60.0),
+            ({"pre_roll": "4.5"}, "pre_roll", 4.5),
+            ({"pre_roll": None}, "pre_roll", 12.0),
+            ({"post_roll": -3}, "post_roll", 0.0),
+            ({"post_roll": 1_000}, "post_roll", 90.0),
+            ({"post_roll": "not a number"}, "post_roll", 8.0),
+            ({"camera_group": 0}, "camera_group", 1),
+            ({"camera_group": 500}, "camera_group", 99),
+            ({"camera_group": "not a number"}, "camera_group", 1),
+            ({"camera_index": -2}, "camera_index", 0),
+            ({"camera_index": 500}, "camera_index", 99),
+            ({"camera_index": None}, "camera_index", 0),
+            ({"race_start_enabled": False}, "race_start_enabled", False),
+            ({"race_start_auto_detect": False}, "race_start_auto_detect", False),
+            ({"race_start_camera_group": 0}, "race_start_camera_group", 1),
+            ({"race_start_camera_group": 500}, "race_start_camera_group", 99),
+            ({"race_start_camera_index": -2}, "race_start_camera_index", 0),
+            ({"race_start_camera_index": 500}, "race_start_camera_index", 99),
+            ({"race_start_corner_mode": "manual_frame"}, "race_start_corner_mode", "manual_frame"),
+            ({"race_start_handoff": "none"}, "race_start_handoff", "none"),
+            ({"race_start_search_seconds": 1}, "race_start_search_seconds", 10.0),
+            ({"race_start_search_seconds": "bad"}, "race_start_search_seconds", 90.0),
+        ]
+        for payload, field_name, expected in cases:
+            with self.subTest(payload=payload):
+                parsed = AppSettings.from_dict(payload)
+                self.assertEqual(expected, getattr(parsed, field_name))
+
     def test_legacy_video_folder_is_migrated_to_the_current_default(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -87,7 +144,8 @@ class SettingsStoreTests(unittest.TestCase):
             legacy.mkdir(parents=True)
             current.mkdir(parents=True)
             with patch.object(settings_module, "default_video_dir", return_value=current), \
-                    patch.object(settings_module, "legacy_video_dir", return_value=legacy):
+                    patch.object(settings_module, "legacy_video_dir", return_value=legacy), \
+                    patch.object(settings_module, "_documents_dir", return_value=current.parent.parent):
                 self.assertEqual(
                     str(current), settings_module.migrate_legacy_video_dir(str(legacy))
                 )

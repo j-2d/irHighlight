@@ -2,13 +2,16 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 
 from app.core.models import Incident
+from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
 
 
@@ -21,18 +24,15 @@ class EventTableTests(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self._old_appdata = os.environ.get("APPDATA")
-        os.environ["APPDATA"] = self._tmp.name
-        self.window = MainWindow()
-
-    def tearDown(self):
-        self.window.close()
-        self.window.deleteLater()
-        if self._old_appdata is None:
-            os.environ.pop("APPDATA", None)
-        else:
-            os.environ["APPDATA"] = self._old_appdata
-        self._tmp.cleanup()
+        self.addCleanup(self._tmp.cleanup)
+        appdata_patch = patch.dict(os.environ, {"APPDATA": self._tmp.name})
+        appdata_patch.start()
+        self.addCleanup(appdata_patch.stop)
+        # Construction schedules a preflight worker; tests must not start it.
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            self.window = MainWindow()
+        self.addCleanup(self.window.deleteLater)
+        self.addCleanup(self.window.close)
 
     @staticmethod
     def _marker(**overrides):
@@ -150,6 +150,73 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("#e06c75", official)
         self.assertEqual("#e5c07b", medium)
         self.assertEqual("#61afef", low)
+
+    def test_status_color_branches(self):
+        cases = [
+            ("Recorded", "#98c379"),
+            ("Recorded (partial)", "#e5c07b"),
+            ("No native file detected", "#e5c07b"),
+            ("Failed", "#e06c75"),
+            ("Cancelled", "#e06c75"),
+            ("Recording", "#61afef"),
+            ("Pending", "#61afef"),
+            ("Unknown status", None),
+            ("", None),
+            (None, None),
+        ]
+        for status, expected in cases:
+            with self.subTest(status=status):
+                color = MainWindow._status_color(status)
+                if expected is None:
+                    self.assertIsNone(color)
+                else:
+                    self.assertEqual(QColor(expected), color)
+
+        event = self._marker(frame=100, car_idx=1)
+        self.window._add_event(event)
+        for status in ("Recorded (partial)", "No native file detected", "Unknown status"):
+            with self.subTest(status=status):
+                event.recording_status = status
+                self.window._refresh_event_row(event)
+                self.assertEqual(status, self.window.table.item(0, 7).text())
+
+    def test_severity_color_unknowns_have_no_override(self):
+        cases = [
+            ("Official", "#e06c75"),
+            ("High", "#e06c75"),
+            ("Medium", "#e5c07b"),
+            ("Low", "#61afef"),
+            ("Unknown", None),
+            ("", None),
+            (None, None),
+        ]
+        for severity, expected in cases:
+            with self.subTest(severity=severity):
+                color = MainWindow._severity_color(severity)
+                if expected is None:
+                    self.assertIsNone(color)
+                else:
+                    self.assertEqual(QColor(expected), color)
+
+    def test_source_filter_and_row_checkbox_toggle_event_include(self):
+        event = self._marker()
+        self.window._add_event(event)
+        checkbox = self.window.table.cellWidget(0, 0)
+        self.assertTrue(event.include)
+        self.assertTrue(checkbox.isChecked())
+
+        for checked in (False, True):
+            with self.subTest(source_filter_checked=checked):
+                self.window.chk_marker.setChecked(checked)
+                self.assertEqual(checked, event.include)
+                self.assertEqual(checked, checkbox.isChecked())
+
+        # A per-row change leaves the source filter alone.
+        checkbox.setChecked(False)
+        self.assertFalse(event.include)
+        self.assertTrue(self.window.chk_marker.isChecked())
+        checkbox.setChecked(True)
+        self.assertTrue(event.include)
 
     def test_official_marker_and_nearby_hint_same_car_are_collapsed(self):
         marker = self._marker()

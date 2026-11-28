@@ -1,15 +1,43 @@
+import json
 import os
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.core import recorder as recorder_module
 from app.core.models import Incident, ReplayState
 from app.core.recorder import NativeRecorder, NativeVideoWatcher, VIDEO_EXTENSIONS
-from app.core.sdk_client import OfficialIncidentScanner
+from app.core.sdk_client import IRacingConnectionError, OfficialIncidentScanner
+
+
+class FakeClock:
+    """Monotonic clock whose sleep advances time without blocking the test."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(0.0, float(seconds))
+
+
+def connect_scanner(scanner):
+    """Connect every scanner signal once and collect emissions for assertions."""
+
+    collected = SimpleNamespace(
+        incident_found=[], scan_complete=[], status=[], error=[]
+    )
+    scanner.incident_found.connect(collected.incident_found.append)
+    scanner.scan_complete.connect(collected.scan_complete.append)
+    scanner.status.connect(collected.status.append)
+    scanner.error.connect(collected.error.append)
+    return collected
 
 
 class FakeGateway:
@@ -152,6 +180,30 @@ class DisabledCaptureGateway(FakeGateway):
         return False
 
 
+class NoCaptureGateway(FakeGateway):
+    """iRacing accepts the toggle but never starts writing a native clip."""
+
+    def __init__(self):
+        super().__init__()
+        self.active_checked = 0
+
+    def vidcap_active(self) -> bool:
+        self.active_checked += 1
+        return False
+
+
+class AutoCameraFailureGateway(FakeGateway):
+    """Auto-shot is unsupported, but the incident camera still works."""
+
+    def __init__(self, video_dir: Path):
+        super().__init__(video_dir=video_dir)
+        self.auto_camera_calls = 0
+
+    def set_incident_auto_camera(self, group: int = 1, camera: int = 0) -> None:
+        self.auto_camera_calls += 1
+        raise IRacingConnectionError("auto-shot unsupported")
+
+
 class StuckMarkerGateway(FakeGateway):
     """The first search repeats the current frame; a nudge frees it."""
 
@@ -255,21 +307,33 @@ class SparseGapGateway(FakeGateway):
 
 
 class OfficialIncidentScannerTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        time_patch = patch("app.core.sdk_client.time", self.clock)
+        time_patch.start()
+        self.addCleanup(time_patch.stop)
+
+    def test_no_progress_timeout_is_clamped_to_at_least_one_second(self):
+        for requested in (0.2, 0.0, -5.0):
+            with self.subTest(requested=requested):
+                scanner = OfficialIncidentScanner(
+                    gateway_factory=lambda: None, no_progress_timeout=requested
+                )
+                self.assertGreaterEqual(scanner.no_progress_timeout, 1.0)
+                self.assertEqual(1.0, scanner.no_progress_timeout)
+
     def test_scanner_starts_at_exact_frame_zero_and_keeps_early_marker(self):
         gateway = SettlingStartGateway()
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
+        self.assertEqual([], signals.error)
         # A tolerance-based wait would have started at frame 2 and skipped it.
-        self.assertEqual([2, 600], [event.frame for event in found])
+        self.assertEqual([2, 600], [event.frame for event in signals.incident_found])
         self.assertEqual(0, gateway.search_positions[0])
 
     def test_scanner_nudges_past_repeated_marker_and_continues(self):
@@ -277,126 +341,102 @@ class OfficialIncidentScannerTests(unittest.TestCase):
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
+        self.assertEqual([], signals.error)
         # The stuck search was retried after a nudge instead of aborting.
         self.assertGreaterEqual(gateway.nudges, 1)
-        self.assertEqual([300, 900], [event.frame for event in found])
+        self.assertEqual([300, 900], [event.frame for event in signals.incident_found])
 
     def test_scanner_survives_a_nudge_that_lands_after_the_first_poll(self):
         gateway = AsyncNudgeGateway()
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
+        self.assertEqual([], signals.error)
         # A tolerance-based nudge wait accepted the stale frame and abandoned
         # the scan before these later markers.
         self.assertGreaterEqual(gateway.nudges, 1)
-        self.assertEqual([300, 900], [event.frame for event in found])
+        self.assertEqual([300, 900], [event.frame for event in signals.incident_found])
 
     def test_five_second_fallback_steps_are_not_reported_as_incidents(self):
         gateway = FallbackStepGateway()
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        completed = []
-        statuses = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.scan_complete.connect(completed.append)
-        scanner.status.connect(statuses.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([11_413], [event.frame for event in found])
-        result = completed[0]
+        self.assertEqual([], signals.error)
+        self.assertEqual([11_413], [event.frame for event in signals.incident_found])
+        result = signals.scan_complete[0]
         events = result[0] if isinstance(result, tuple) else result
         self.assertEqual([11_413], [event.frame for event in events])
         # The scan stopped as soon as the 5 s cadence was established instead
         # of walking the whole replay and fabricating hundreds of markers.
         self.assertLess(gateway.searches, 20)
-        self.assertTrue(any("five seconds" in line for line in statuses))
+        self.assertTrue(any("five seconds" in line for line in signals.status))
 
     def test_replay_without_markers_reports_none_instead_of_the_first_step(self):
         gateway = FallbackStepGateway(first_marker=300)
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        statuses = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.status.connect(statuses.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([], found)
-        self.assertTrue(any("Found 0 replay incident" in line for line in statuses))
+        self.assertEqual([], signals.error)
+        self.assertEqual([], signals.incident_found)
+        self.assertTrue(any("Found 0 replay incident" in line for line in signals.status))
 
     def test_four_five_second_gaps_are_kept_when_a_later_marker_follows(self):
         gateway = SparseGapGateway([600, 900, 1_200, 1_500, 1_800, 5_000])
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([600, 900, 1_200, 1_500, 1_800, 5_000], [event.frame for event in found])
+        self.assertEqual([], signals.error)
+        self.assertEqual(
+            [600, 900, 1_200, 1_500, 1_800, 5_000],
+            [event.frame for event in signals.incident_found],
+        )
 
     def test_scanner_refuses_to_scan_while_the_replay_is_still_playing(self):
         gateway = UnpausableGateway()
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], found)
-        self.assertEqual(1, len(errors))
-        self.assertIn("still playing", errors[0].lower())
+        self.assertEqual([], signals.incident_found)
+        self.assertEqual(1, len(signals.error))
+        self.assertIn("still playing", signals.error[0].lower())
 
     def test_scanner_retries_driver_info_after_the_start_settles(self):
         gateway = DelayedDriverInfoGateway()
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
+        self.assertEqual([], signals.error)
         self.assertGreaterEqual(gateway.name_calls, 2)
-        self.assertEqual(["Alice"], [event.driver_name for event in found])
+        self.assertEqual(["Alice"], [event.driver_name for event in signals.incident_found])
 
     def test_scanner_assigns_driver_from_camera_car_idx(self):
         gateway = FakeGateway(incident_frames=[600])
@@ -405,16 +445,13 @@ class OfficialIncidentScannerTests(unittest.TestCase):
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([3], [event.car_idx for event in found])
-        self.assertEqual(["Alice"], [event.driver_name for event in found])
+        self.assertEqual([], signals.error)
+        self.assertEqual([3], [event.car_idx for event in signals.incident_found])
+        self.assertEqual(["Alice"], [event.driver_name for event in signals.incident_found])
 
     def test_scanner_ignores_practice_and_qualifying_sessions(self):
         class SessionTypeGateway(FakeGateway):
@@ -440,19 +477,14 @@ class OfficialIncidentScannerTests(unittest.TestCase):
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        statuses = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.status.connect(statuses.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([900], [e.frame for e in found])
-        self.assertEqual([2], [e.session_num for e in found])
-        self.assertTrue(any("Ignoring practice/qualifying" in s for s in statuses))
+        self.assertEqual([], signals.error)
+        self.assertEqual([900], [e.frame for e in signals.incident_found])
+        self.assertEqual([2], [e.session_num for e in signals.incident_found])
+        self.assertTrue(any("Ignoring practice/qualifying" in s for s in signals.status))
 
     def test_scanner_retries_when_search_stalls_at_replay_start(self):
         class StartStallGateway(FakeGateway):
@@ -471,18 +503,13 @@ class OfficialIncidentScannerTests(unittest.TestCase):
 
         gateway = StartStallGateway()
         scanner = OfficialIncidentScanner(gateway_factory=lambda: gateway, no_progress_timeout=0.2)
-        found = []
-        statuses = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.status.connect(statuses.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([2400, 3000], [e.frame for e in found])
-        self.assertTrue(any("Found 2 replay incident marker(s)." in s for s in statuses))
+        self.assertEqual([], signals.error)
+        self.assertEqual([2400, 3000], [e.frame for e in signals.incident_found])
+        self.assertTrue(any("Found 2 replay incident marker(s)." in s for s in signals.status))
 
     def test_scanner_finds_every_marker_and_restores_position(self):
         gateway = FakeGateway()
@@ -490,17 +517,16 @@ class OfficialIncidentScannerTests(unittest.TestCase):
         scanner = OfficialIncidentScanner(
             gateway_factory=lambda: gateway, no_progress_timeout=0.2
         )
-        found = []
-        errors = []
-        scanner.incident_found.connect(found.append)
-        scanner.error.connect(errors.append)
+        signals = connect_scanner(scanner)
 
         scanner.run()
 
-        self.assertEqual([], errors)
-        self.assertEqual([600, 1_200, 1_800], [event.frame for event in found])
-        self.assertEqual(3, len(found))
-        self.assertTrue(all(event.source == "iRacing replay marker" for event in found))
+        self.assertEqual([], signals.error)
+        self.assertEqual([600, 1_200, 1_800], [event.frame for event in signals.incident_found])
+        self.assertEqual(3, len(signals.incident_found))
+        self.assertTrue(all(
+            event.source == "iRacing replay marker" for event in signals.incident_found
+        ))
         self.assertEqual(900, gateway.frame)
 
 
@@ -538,7 +564,8 @@ class NativeRecorderTests(unittest.TestCase):
             errors = []
             recorder.error.connect(errors.append)
 
-            recorder.run()
+            with patch.object(recorder_module.shutil, "which", return_value=None):
+                recorder.run()
 
             self.assertEqual([], errors)
             # Only the two included events are captured.
@@ -547,7 +574,18 @@ class NativeRecorderTests(unittest.TestCase):
             self.assertEqual("Recorded", incidents[0].recording_status)
             self.assertEqual("Pending", incidents[1].recording_status)
             self.assertEqual("Recorded", incidents[2].recording_status)
-            self.assertTrue((output_dir / "highlight_manifest.json").is_file())
+            manifest_path = output_dir / "highlight_manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(False, manifest["cancelled"])
+            self.assertEqual(1.0, manifest["pre_roll_seconds"])
+            self.assertEqual(1.0, manifest["post_roll_seconds"])
+            self.assertEqual(str(video_dir), manifest["native_video_dir"])
+            self.assertIsNone(manifest["fallback_video_dir"])
+            self.assertEqual([str(path) for path in recorder._clips], manifest["clips"])
+            self.assertIsNone(manifest["combined_output"])
+            self.assertEqual([event.to_dict() for event in incidents], manifest["events"])
+            self.assertIn("created_at", manifest)
             # Capture must be stopped and playback paused at the end.
             self.assertFalse(gateway.capture_active)
             self.assertFalse(gateway.playing)
@@ -684,6 +722,166 @@ class NativeRecorderTests(unittest.TestCase):
             self.assertIn("video settings", errors[0].lower())
             self.assertEqual("Failed", incident.recording_status)
 
+    def test_vidcap_active_false_reports_error_without_a_video(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            gateway = NoCaptureGateway()
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            done = []
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+            clock = FakeClock()
+            time_stub = SimpleNamespace(
+                monotonic=clock.monotonic, sleep=clock.sleep,
+                time=time.time, strftime=time.strftime,
+            )
+
+            with patch.object(recorder_module, "time", time_stub):
+                recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("did not start native video capture", errors[0].lower())
+            self.assertEqual([], done)
+            self.assertEqual(0, len(recorder._clips))
+            self.assertEqual("Failed", incident.recording_status)
+            self.assertIsNone(incident.output_path)
+            self.assertFalse(gateway.capture_active)
+            self.assertGreaterEqual(gateway.active_checked, 2)
+            self.assertEqual([], list(video_dir.glob("*")))
+
+    def test_failed_auto_camera_falls_back_to_the_configured_incident_camera(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            gateway = AutoCameraFailureGateway(video_dir)
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.status.connect(statuses.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual(1, gateway.auto_camera_calls)
+            self.assertIn(("camera", 1, 0), gateway.calls)
+            self.assertTrue(any("auto-shot unavailable" in line for line in statuses))
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertTrue(Path(incident.output_path).is_file())
+
+    def test_event_without_a_frame_uses_the_legacy_approximate_frame(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            gateway = FakeGateway(video_dir=video_dir)
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="legacy marker", frame=None)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            statuses = []
+            errors = []
+            recorder.status.connect(statuses.append)
+            recorder.error.connect(errors.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertTrue(any("approximate frame" in line for line in statuses))
+            self.assertEqual(600, gateway.capture_started_at)
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertTrue(Path(incident.output_path).is_file())
+
+    def test_no_selected_incidents_is_reported_without_recording(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="skipped", frame=600, include=False)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: None,
+            )
+            errors = []
+            done = []
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+
+            recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("no incidents are selected", errors[0].lower())
+            self.assertEqual([], done)
+            self.assertEqual([], recorder._clips)
+            self.assertEqual("Pending", incident.recording_status)
+            self.assertEqual([], list((root / "output").glob("*.mp4")))
+            self.assertTrue((root / "output" / "highlight_manifest.json").is_file())
+
+    def test_no_replay_loaded_is_reported_without_recording(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = FakeGateway(total_frames=0, incident_frames=[])
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(root / "videos"),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            recorder.error.connect(errors.append)
+
+            recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("no replay is loaded", errors[0].lower())
+            self.assertIn(("close",), gateway.calls)
+            self.assertEqual([], recorder._clips)
+            self.assertEqual("Pending", incident.recording_status)
+            self.assertEqual([], list((root / "videos").glob("*")))
+
+    def test_missing_native_file_marks_the_event_without_a_clip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            gateway = FakeGateway()  # no video_dir: iRacing writes no clip
+            incident = Incident(time=10.0, kind="Replay incident marker", severity="Official",
+                                description="marker", frame=600)
+            recorder = NativeRecorder(
+                [incident], pre_roll=0.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            errors = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.status.connect(statuses.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual("No native file detected", incident.recording_status)
+            self.assertIsNone(incident.output_path)
+            self.assertEqual([], recorder._clips)
+            self.assertTrue(any("No new native video file" in line for line in statuses))
+            self.assertEqual([], list(video_dir.glob("*")))
+
     def test_stop_during_ffmpeg_terminates_the_child(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -751,7 +949,8 @@ class NativeRecorderTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, "", "")
 
             recorder._run_ffmpeg = fake_run_ffmpeg
-            recorder.run()
+            with patch.object(recorder_module.shutil, "which", return_value="ffmpeg"):
+                recorder.run()
 
             self.assertEqual(1, len(done))
             final_output = Path(done[0])
@@ -800,7 +999,8 @@ class NativeRecorderTests(unittest.TestCase):
         recorder = NativeRecorder([], pre_roll=0, post_roll=0,
                                   output_dir="", video_dir="", settle_seconds=0.0)
         gateway = StubGateway()
-        self.assertTrue(recorder._wait_for_end_frame(gateway, 1_200, 0))
+        reached_end, _handoff = recorder._wait_for_end_frame(gateway, 1_200, 0)
+        self.assertTrue(reached_end)
         # The lone zero was not enough: the third reading was still consumed.
         self.assertEqual(3, gateway.polls)
 
