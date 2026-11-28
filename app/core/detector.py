@@ -33,8 +33,8 @@ class IncidentDetector:
         self.driver_names = dict(driver_names or {})
 
     def _add(self, sample, kind, severity, description, car_idx=None, cooldown=4.0,
-             source="Telemetry heuristic"):
-        key = f"{sample.replay_session_num}:{kind}:{car_idx}"
+             source="Telemetry heuristic", car_idx_b: int | None = None):
+        key = f"{sample.replay_session_num}:{kind}:{car_idx}:{car_idx_b}"
         if sample.replay_time - self.last_event_by_key.get(key, -1e9) < cooldown:
             return
         self.last_event_by_key[key] = sample.replay_time
@@ -44,6 +44,7 @@ class IncidentDetector:
             severity=severity,
             description=description,
             car_idx=car_idx,
+            car_idx_b=car_idx_b,
             driver_name=(self.driver_names.get(car_idx, "") if car_idx is not None else ""),
             frame=sample.frame,
             session_num=sample.replay_session_num,
@@ -97,7 +98,7 @@ class IncidentDetector:
                 a, b, gap = close_pair
                 self._add(s, "Near-miss candidate", "Low",
                           f"Cars {a} and {b} have a very small longitudinal track gap ({gap:.5f} lap); review visually",
-                          a, cooldown=15.0)
+                          a, cooldown=15.0, car_idx_b=b)
 
         self.previous = s
         return self.events

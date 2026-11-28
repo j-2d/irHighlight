@@ -49,6 +49,104 @@ class SettingsStoreTests(unittest.TestCase):
                         getattr(defaults, field_name), getattr(loaded, field_name)
                     )
 
+    def test_overlay_settings_round_trip(self):
+        settings = AppSettings(
+            event_name="Season 4 Final",
+            overlay_enabled=False,
+            intro_seconds=6.5,
+            broll_enabled=True,
+            broll_camera_group=2,
+            broll_camera_index=4,
+            broll_start_frame=300,
+            broll_seconds=7.5,
+            broll_time_offset=-0.75,
+            leaderboard_enabled=False,
+            leaderboard_rows=10,
+            overlay_font_family="Consolas",
+            overlay_fonts_dir="C:/Windows/Fonts",
+            overlay_time_offset=1.25,
+            overlay_width=1280,
+            overlay_height=720,
+            overlay_fps=30,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            store = SettingsStore(Path(temporary) / "settings.json")
+            store.save(settings)
+            loaded = store.load()
+
+        for name in (
+            "event_name",
+            "overlay_enabled",
+            "intro_seconds",
+            "broll_enabled",
+            "broll_camera_group",
+            "broll_camera_index",
+            "broll_start_frame",
+            "broll_seconds",
+            "broll_time_offset",
+            "leaderboard_enabled",
+            "leaderboard_rows",
+            "overlay_font_family",
+            "overlay_fonts_dir",
+            "overlay_time_offset",
+            "overlay_width",
+            "overlay_height",
+            "overlay_fps",
+        ):
+            with self.subTest(setting=name):
+                self.assertEqual(getattr(settings, name), getattr(loaded, name))
+
+    def test_old_settings_json_gets_overlay_defaults(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            path.write_text(
+                json.dumps({"pre_roll": 3.0, "filters": {"near_miss": True}}), encoding="utf-8"
+            )
+            loaded = SettingsStore(path).load()
+
+        self.assertEqual(3.0, loaded.pre_roll)
+        self.assertEqual("", loaded.event_name)
+        self.assertTrue(loaded.overlay_enabled)
+        self.assertEqual(5.0, loaded.intro_seconds)
+        self.assertTrue(loaded.broll_enabled)
+        self.assertEqual(1, loaded.broll_camera_group)
+        self.assertEqual(0, loaded.broll_camera_index)
+        self.assertEqual(0, loaded.broll_start_frame)
+        self.assertEqual(5.0, loaded.broll_seconds)
+        self.assertEqual(0.0, loaded.broll_time_offset)
+        self.assertTrue(loaded.leaderboard_enabled)
+        self.assertEqual(5, loaded.leaderboard_rows)
+        self.assertEqual("Arial", loaded.overlay_font_family)
+        self.assertEqual("", loaded.overlay_fonts_dir)
+        self.assertEqual(0.0, loaded.overlay_time_offset)
+        self.assertEqual(0, loaded.overlay_width)
+        self.assertEqual(0, loaded.overlay_height)
+        self.assertEqual(0, loaded.overlay_fps)
+
+    def test_overlay_values_are_clamped_to_supported_ranges(self):
+        loaded = AppSettings.from_dict({
+            "event_name": 123,
+            "overlay_enabled": "no",
+            "intro_seconds": 999,
+            "broll_seconds": 0,
+            "broll_start_frame": -5,
+            "leaderboard_rows": 99,
+            "overlay_font_family": None,
+            "overlay_width": -1,
+            "overlay_height": 99999,
+            "overlay_fps": 999,
+        })
+        self.assertEqual("", loaded.event_name)
+        self.assertTrue(loaded.overlay_enabled)
+        self.assertEqual(30.0, loaded.intro_seconds)
+        self.assertEqual(1.0, loaded.broll_seconds)
+        self.assertEqual(0, loaded.broll_start_frame)
+        self.assertEqual(12, loaded.leaderboard_rows)
+        self.assertEqual("Arial", loaded.overlay_font_family)
+        self.assertEqual(0, loaded.overlay_width)
+        self.assertEqual(4320, loaded.overlay_height)
+        self.assertEqual(240, loaded.overlay_fps)
+
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

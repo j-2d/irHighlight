@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.core.models import Incident
+from app.core.settings import AppSettings
 from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
 
@@ -37,6 +38,21 @@ class FakeCheckBox(FakeWidget):
         return False
 
 
+class LineEditStub(FakeWidget):
+    """Behaves like QLineEdit, whose text is a method rather than a field."""
+
+    def __init__(self, text=""):
+        super().__init__()
+        del self.text  # expose the text() method instead of FakeWidget's field
+        self._text = text
+
+    def text(self):
+        return self._text
+
+    def setText(self, text):
+        self._text = text
+
+
 class FakeSignal:
     def connect(self, slot):
         return None
@@ -52,6 +68,44 @@ class FakeScanner:
     sample_ready = FakeSignal()
 
     def __init__(self, *args, **kwargs):
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+
+class FakePreflightWorker:
+    """Preflight double whose signals can be emitted from the test."""
+
+    def __init__(self, *args, **kwargs):
+        self.status = SignalStub()
+        self.checked = SignalStub()
+        self.error = SignalStub()
+        self.finished = SignalStub()
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+
+class _SettingsStoreStub:
+    """Returns overlay settings without touching disk."""
+
+    def load(self):
+        return AppSettings(event_name="Final", overlay_enabled=True, broll_enabled=True)
+
+
+class FakeRecorder:
+    """NativeRecorder double with Qt-style signals for status wiring tests."""
+
+    def __init__(self, *args, **kwargs):
+        self.status = SignalStub()
+        self.progress = SignalStub()
+        self.event_done = SignalStub()
+        self.error = SignalStub()
+        self.done = SignalStub()
+        self.cancelled = SignalStub()
+        self.finished = SignalStub()
         self.started = False
 
     def start(self):
@@ -106,6 +160,17 @@ class StubWindow:
     _hint_scan_finished = MainWindow._hint_scan_finished
     _start_official_scan = MainWindow._start_official_scan
     _start_hint_scan = MainWindow._start_hint_scan
+    _start_preflight = MainWindow._start_preflight
+    _preflight_checked = MainWindow._preflight_checked
+    _preflight_error = MainWindow._preflight_error
+    _start_recording = MainWindow._start_recording
+    _record_status = MainWindow._record_status
+    _record_progress = MainWindow._record_progress
+    _record_event_done = MainWindow._record_event_done
+    _record_error = MainWindow._record_error
+    _record_done = MainWindow._record_done
+    _record_cancelled = MainWindow._record_cancelled
+    _record_thread_finished = MainWindow._record_thread_finished
     _stop_all = MainWindow._stop_all
     _jump_to_selected = MainWindow._jump_to_selected
     _jump_done = MainWindow._jump_done
@@ -117,6 +182,12 @@ class StubWindow:
         self.connection_status = FakeWidget()
         self.progress = FakeWidget()
         self.stop_btn = FakeWidget()
+        self.detected_track = FakeWidget()
+        self.video_dir = LineEditStub()
+        self.output = LineEditStub("C:/highlights")
+        self.pre = FakeSpinBox()
+        self.post = FakeSpinBox()
+        self.settings_store = _SettingsStoreStub()
 
         self.auto_camera = FakeCheckBox()
         self.camera_group = FakeSpinBox()
@@ -329,6 +400,53 @@ class ScanStatusTests(unittest.TestCase):
         # done/error finish the activity on their own; the guard must not repeat it.
         window._jump_finished()
         self.assertEqual(["jump"], window.finished)
+
+    def test_preflight_report_surfaces_detected_track_next_to_event_name(self):
+        window = StubWindow()
+        worker = FakePreflightWorker()
+        with patch.object(main_window_module, "PreflightWorker", lambda *args, **kwargs: worker):
+            window._start_preflight()
+
+        worker.checked.emit({"track_name": "Road America - Full Course", "replay_loaded": True})
+
+        self.assertTrue(worker.started)
+        self.assertEqual("Detected: Road America - Full Course", window.detected_track.text)
+        self.assertEqual("iRacing connected • replay loaded", window.connection_status.text)
+
+        worker.checked.emit({"track_name": ""})
+        self.assertEqual("Detected: —", window.detected_track.text)
+
+    def test_render_failure_status_is_logged_without_failing_the_recording(self):
+        window = StubWindow()
+        window.incidents = [Incident(
+            time=1.0, kind="Replay incident marker", severity="Official",
+            description="marker", frame=60, include=True, source="iRacing replay marker",
+        )]
+        recorder = FakeRecorder()
+        captured = {}
+
+        def recorder_factory(*args, **kwargs):
+            captured.update(kwargs)
+            return recorder
+
+        with patch.object(main_window_module, "NativeRecorder", recorder_factory):
+            window._start_recording()
+
+        recorder.status.emit(
+            "Overlay rendering failed; the native clips and combined video were preserved."
+        )
+
+        self.assertTrue(recorder.started)
+        self.assertIn(
+            "Overlay rendering failed; the native clips and combined video were preserved.",
+            window.logs,
+        )
+        self.assertEqual("Overlays skipped • native video preserved", window.connection_status.text)
+        self.assertEqual([], window.errors)
+        # Overlay kwargs come from the saved AppSettings, not from omitted GUI state.
+        self.assertTrue(captured["overlay_enabled"])
+        self.assertTrue(captured["broll_enabled"])
+        self.assertEqual("Final", captured["event_name"])
 
 
 if __name__ == "__main__":

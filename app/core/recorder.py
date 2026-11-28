@@ -4,13 +4,17 @@ import json
 import shutil
 import subprocess
 import time
+from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import QThread, Signal
 
-from .models import Incident
+from .models import ClipOverlay, Incident, RenderPlan
+from .overlay_renderer import OverlayRenderer
 from .sdk_client import IRacingConnectionError, IRacingGateway, wait_for_frame
 from .settings import default_video_dir, legacy_video_dir, same_path
+from .standings import StandingsSampler
 
 
 # iRacing writes WMV by default; include the other common container types so
@@ -121,6 +125,23 @@ class NativeRecorder(QThread):
         camera_index: int = 0,
         settle_seconds: float = 0.45,
         gateway_factory=IRacingGateway,
+        event_name: str = "",
+        overlay_enabled: bool = False,
+        intro_seconds: float = 5.0,
+        broll_enabled: bool = False,
+        broll_camera_group: int = 1,
+        broll_camera_index: int = 0,
+        broll_start_frame: int = 0,
+        broll_seconds: float = 5.0,
+        broll_time_offset: float = 0.0,
+        leaderboard_enabled: bool = True,
+        leaderboard_rows: int = 5,
+        overlay_font_family: str = "Arial",
+        overlay_fonts_dir: str = "",
+        overlay_time_offset: float = 0.0,
+        overlay_width: int = 0,
+        overlay_height: int = 0,
+        overlay_fps: int = 0,
     ):
         super().__init__(parent)
         self.incidents = incidents
@@ -134,11 +155,51 @@ class NativeRecorder(QThread):
         self.camera_index = max(0, int(camera_index))
         self.settle_seconds = max(0.0, float(settle_seconds))
         self.gateway_factory = gateway_factory
+        # Overlays default off for callers that only expect native clips. The
+        # GUI passes every field from AppSettings explicitly.
+        self.event_name = str(event_name or "")
+        self.overlay_enabled = bool(overlay_enabled)
+        self.intro_seconds = max(0.0, min(30.0, float(intro_seconds)))
+        self.broll_enabled = bool(broll_enabled)
+        self.broll_camera_group = max(1, int(broll_camera_group))
+        self.broll_camera_index = max(0, int(broll_camera_index))
+        self.broll_start_frame = max(0, int(broll_start_frame))
+        self.broll_seconds = max(1.0, min(30.0, float(broll_seconds)))
+        self.broll_time_offset = float(broll_time_offset)
+        self.leaderboard_enabled = bool(leaderboard_enabled)
+        self.leaderboard_rows = max(3, min(12, int(leaderboard_rows)))
+        self.overlay_time_offset = float(overlay_time_offset)
+        self.overlay_settings = SimpleNamespace(
+            intro_seconds=self.intro_seconds,
+            broll_time_offset=self.broll_time_offset,
+            leaderboard_rows=self.leaderboard_rows,
+            overlay_font_family=str(overlay_font_family or "Arial"),
+            overlay_fonts_dir=str(overlay_fonts_dir or ""),
+            overlay_time_offset=self.overlay_time_offset,
+            overlay_width=max(0, int(overlay_width)),
+            overlay_height=max(0, int(overlay_height)),
+            overlay_fps=max(0, int(overlay_fps)),
+        )
         self._stop = False
         self._capture_active = False
         self.was_cancelled = False
         self._clips: list[Path] = []
+        self._clip_sources: list[tuple[Incident, Path]] = []
         self._run_timestamp = time.strftime("%Y%m%d_%H%M%S")
+        self.broll_path: Path | None = None
+        self.track_name = ""
+        self._driver_names: dict[int, str] = {}
+        self._standings_sampler: StandingsSampler | None = None
+        self._render_plan: RenderPlan | None = None
+        self._render_report: dict = {
+            "attempted": False,
+            "intro_ok": False,
+            "rendered_clips": [],
+            "final_ok": False,
+            "output": None,
+            "error": "",
+        }
+        self._overlay_rendered = False
 
     @staticmethod
     def _fallback_video_dir(configured: Path) -> Path | None:
@@ -197,6 +258,10 @@ class NativeRecorder(QThread):
         *,
         handoff_frame: int | None = None,
         handoff_callback=None,
+        sampler: StandingsSampler | None = None,
+        samples: list | None = None,
+        driver_names: dict[int, str] | None = None,
+        incident: Incident | None = None,
     ) -> tuple[bool, dict[str, object]]:
         expected_duration = max(1.0, (end_frame - start_frame) / 60.0)
         deadline = time.monotonic() + expected_duration + 25.0
@@ -219,6 +284,26 @@ class NativeRecorder(QThread):
                         handoff_result = {"handoff_applied": False, "handoff_error": str(exc)}
                         self.status.emit(f"Camera handoff failed: {exc}")
                 handoff_done = True
+            if sampler is not None and state.is_playing:
+                # Sampling shares the recording poll loop; no second SDK
+                # connection or polling thread is needed. It runs alongside
+                # the race-start camera handoff on the very same replay poll.
+                try:
+                    snapshot = sampler.sample(
+                        gateway,
+                        driver_names or {},
+                        frame_offset=start_frame,
+                        max_rows=self.leaderboard_rows,
+                    )
+                    if snapshot is not None:
+                        if samples is not None:
+                            samples.append(snapshot)
+                        if incident is not None:
+                            change = sampler.feed(snapshot)
+                            if change is not None:
+                                incident.lead_changes.append(change)
+                except Exception:
+                    pass
             if state.frame >= end_frame:
                 return True, handoff_result
             # A single zero can be a transient SDK reading; require two
@@ -326,6 +411,153 @@ class NativeRecorder(QThread):
         except IRacingConnectionError as exc:
             self.status.emit(f"Clip {index}/{total}: handoff camera failed ({exc}); keeping current camera.")
             return {"handoff": handoff, "handoff_applied": False, "handoff_error": str(exc)}
+    @staticmethod
+    def _camera_snapshot(gateway: IRacingGateway) -> dict[str, int]:
+        """Read the current camera state so a B-roll pass can restore it."""
+
+        def read(key: str, default: int = 0) -> int:
+            method = getattr(gateway, "value", None)
+            raw = default
+            if callable(method):
+                try:
+                    raw = method(key, default)
+                except Exception:
+                    raw = default
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            "state": read("CamCameraState", 0),
+            "group": read("CamGroupNumber", 1),
+            "camera": read("CamCameraNumber", 0),
+            "car_idx": read("CamCarIdx", -1),
+        }
+
+    def _record_broll(
+        self, gateway: IRacingGateway, watchers: list[tuple[NativeVideoWatcher, Path]]
+    ) -> Path | None:
+        """Record a short leader-camera pass for the animated intro.
+
+        This is best-effort: any camera/capture failure leaves the highlight
+        run intact and the renderer falls back to a plain title card.
+        """
+
+        if not self.broll_enabled:
+            return None
+        self.broll_path = None
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.status.emit("Recording B-roll intro footage with the configured replay camera…")
+        saved = self._camera_snapshot(gateway)
+        capture_started_at: float | None = None
+        try:
+            try:
+                auto_shot = getattr(gateway, "set_auto_shot", None)
+                if callable(auto_shot):
+                    auto_shot(False)
+                leader_camera = getattr(gateway, "set_leader_camera", None)
+                if callable(leader_camera):
+                    leader_camera(self.broll_camera_group, self.broll_camera_index)
+            except IRacingConnectionError as exc:
+                self.status.emit(
+                    f"Leader camera was unavailable ({exc}); recording the current iRacing camera."
+                )
+
+            start_frame = self.broll_start_frame
+            end_frame = start_frame + round(self.broll_seconds * 60)
+            gateway.pause()
+            gateway.seek_absolute_frame(start_frame)
+            reached = wait_for_frame(
+                gateway, start_frame, timeout=12.0, stop_requested=lambda: self._stop
+            )
+            if reached is None:
+                if self._stop:
+                    return None
+                raise IRacingConnectionError("Timed out while seeking the B-roll start frame.")
+            if self.settle_seconds:
+                time.sleep(self.settle_seconds)
+            before = [watcher.snapshot() for watcher, _directory in watchers]
+            folders = " and ".join(str(directory) for _watcher, directory in watchers)
+            self.status.emit(f"B-roll: recording {self.broll_seconds:g}s from {folders}…")
+            capture_started_at = time.time()
+            gateway.start_video_capture()
+            self._capture_active = True
+            reached_end = False
+            try:
+                active_check = getattr(gateway, "vidcap_active", None)
+                if callable(active_check):
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not bool(active_check()):
+                        time.sleep(0.05)
+                    if not bool(active_check()):
+                        raise IRacingConnectionError("iRacing did not start B-roll video capture.")
+                if self.settle_seconds:
+                    time.sleep(self.settle_seconds)
+                gateway.play()
+                reached_end, _handoff = self._wait_for_end_frame(gateway, end_frame, start_frame)
+            finally:
+                try:
+                    gateway.pause()
+                finally:
+                    if self._capture_active:
+                        gateway.end_video_capture()
+                        self._capture_active = False
+            if not reached_end or self._stop:
+                self.status.emit("B-roll capture stopped early; continuing without intro footage.")
+                return None
+
+            source: Path | None = None
+            source_dir: Path | None = None
+            for position, (watcher, directory) in enumerate(watchers):
+                timeout = max(45.0, self.post_roll + 60.0) if position == 0 else 10.0
+                candidate = watcher.wait_for_new_file(
+                    before[position],
+                    timeout=timeout,
+                    stop_requested=lambda: self._stop,
+                    capture_started_at=capture_started_at,
+                )
+                if candidate is not None and candidate.exists():
+                    source = candidate
+                    source_dir = directory
+                    break
+            if source is None or source_dir is None:
+                self.status.emit("No B-roll file was detected; continuing without intro footage.")
+                return None
+            number = 1
+            destination = self.output_dir / f"broll_{number}{source.suffix.lower()}"
+            while destination.exists():
+                number += 1
+                destination = self.output_dir / f"broll_{number}{source.suffix.lower()}"
+            shutil.copy2(source, destination)
+            self.broll_path = destination
+            self.status.emit(f"B-roll saved: {destination}")
+            return destination
+        except Exception as exc:
+            self.status.emit(f"B-roll capture was unavailable ({exc}); continuing without it.")
+            return None
+        finally:
+            if self._capture_active:
+                try:
+                    gateway.pause()
+                    gateway.end_video_capture()
+                except Exception:
+                    pass
+                self._capture_active = False
+            for name, method_name, args in (
+                ("camera state", "set_camera_state", (saved["state"],)),
+                ("car camera", "set_car_camera",
+                 (saved["car_idx"] if saved["car_idx"] >= 0 else None,
+                  saved["group"] if saved["group"] >= 1 else self.broll_camera_group,
+                  max(0, saved["camera"]))),
+            ):
+                method = getattr(gateway, method_name, None)
+                if not callable(method):
+                    continue
+                try:
+                    method(*args)
+                except Exception as exc:
+                    self.status.emit(f"Could not restore the {name} after B-roll: {exc}")
 
     def _record_one(
         self,
@@ -424,13 +656,27 @@ class NativeRecorder(QThread):
             if self.settle_seconds:
                 time.sleep(self.settle_seconds)
             gateway.play()
+            play_start_frame = 0
+            try:
+                play_start_frame = gateway.replay_state().frame
+            except Exception:
+                play_start_frame = start_frame
+            samples: list = []
             reached_end, handoff_result = self._wait_for_end_frame(
                 gateway,
                 end_frame,
                 start_frame,
                 handoff_frame=handoff_frame,
                 handoff_callback=lambda _state: self._apply_camera_handoff(gateway, incident, index, total),
+                sampler=self._standings_sampler,
+                samples=samples,
+                driver_names=self._driver_names,
+                incident=incident,
             )
+            incident.metadata["capture_started_at"] = capture_started_at
+            incident.metadata["play_start_frame"] = play_start_frame
+            incident.metadata["overlay_time_offset"] = self.overlay_time_offset
+            incident.metadata["standing_snapshots"] = samples
         finally:
             # Explicit stop is important: toggle commands can accidentally
             # start a second capture after a partial failure.
@@ -487,8 +733,87 @@ class NativeRecorder(QThread):
         incident.recording_status = "Recorded" if reached_end else "Recorded (partial)"
         return destination
 
+    def _build_render_plan(self) -> RenderPlan:
+        clips: list[ClipOverlay] = []
+        for incident, path in self._clip_sources:
+            event_frame = self._event_frame(incident)
+            snapshots = incident.metadata.get("standing_snapshots") or []
+            clips.append(
+                ClipOverlay(
+                    clip_path=str(path),
+                    start_frame=max(0, event_frame - round(self.pre_roll * 60)),
+                    end_frame=event_frame + round(self.post_roll * 60),
+                    intro_seconds=self.intro_seconds,
+                    incident_event_id=incident.event_id,
+                    driver_names=list(incident.driver_names or []),
+                    lead_changes=list(incident.lead_changes or []),
+                    standing_snapshots=list(snapshots),
+                )
+            )
+        return RenderPlan(
+            track_name=self.track_name,
+            event_name=self.event_name or self.track_name,
+            intro_path=str(self.broll_path) if self.broll_path else None,
+            clips=clips,
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        )
+
+    def _post_combine(
+        self, raw_output: Path | None, *, force: bool = False
+    ) -> Path | None:
+        """Single hook for rendering overlays after any combine branch."""
+
+        if (
+            raw_output is None
+            or self._overlay_rendered
+            or not self.overlay_enabled
+            or not self._clips
+            or (self._stop and not force)
+        ):
+            return raw_output
+        self._overlay_rendered = True
+        self.status.emit("Rendering overlaid highlights…")
+        self._render_plan = self._build_render_plan()
+        renderer = OverlayRenderer(
+            self.output_dir,
+            self.overlay_settings,
+            self.status.emit,
+            lambda command, timeout: self._run_ffmpeg(command, timeout, interruptible=False),
+        )
+        result = renderer.render_all(
+            self._render_plan,
+            self.incidents,
+            self.broll_path,
+            raw_output,
+            sample_clip=self._clips[0],
+        )
+        self._render_plan.ffmpeg_version = renderer.ffmpeg_version
+        self._render_report = result.to_dict()
+        if result.output is None:
+            self.status.emit(
+                "Overlay rendering failed; the native clips and combined video were preserved."
+            )
+            return raw_output
+        final_output = Path(result.output)
+        try:
+            raw_resolved = raw_output.resolve()
+        except OSError:
+            raw_resolved = raw_output
+        for incident in self.incidents:
+            if not incident.output_path:
+                continue
+            try:
+                resolved = Path(incident.output_path).resolve()
+            except OSError:
+                resolved = Path(incident.output_path)
+            if resolved == raw_resolved:
+                incident.output_path = str(final_output)
+        self.status.emit(f"Overlay highlights created: {final_output}")
+        return final_output
+
     def _write_manifest(self, final_output: Path | None = None) -> Path:
         manifest = {
+            "schema_version": 2,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "cancelled": self.was_cancelled,
             "pre_roll_seconds": self.pre_roll,
@@ -498,6 +823,29 @@ class NativeRecorder(QThread):
             "clips": [str(path) for path in self._clips],
             "combined_output": str(final_output) if final_output else None,
             "events": [incident.to_dict() for incident in self.incidents],
+            "track_name": self.track_name,
+            "event_name": self.event_name,
+            "overlay_settings": {
+                "overlay_enabled": self.overlay_enabled,
+                "intro_seconds": self.intro_seconds,
+                "broll_enabled": self.broll_enabled,
+                "broll_camera_group": self.broll_camera_group,
+                "broll_camera_index": self.broll_camera_index,
+                "broll_start_frame": self.broll_start_frame,
+                "broll_seconds": self.broll_seconds,
+                "broll_time_offset": self.broll_time_offset,
+                "leaderboard_enabled": self.leaderboard_enabled,
+                "leaderboard_rows": self.leaderboard_rows,
+                "overlay_font_family": self.overlay_settings.overlay_font_family,
+                "overlay_fonts_dir": self.overlay_settings.overlay_fonts_dir,
+                "overlay_time_offset": self.overlay_time_offset,
+                "overlay_width": self.overlay_settings.overlay_width,
+                "overlay_height": self.overlay_settings.overlay_height,
+                "overlay_fps": self.overlay_settings.overlay_fps,
+            },
+            "broll_clip": str(self.broll_path) if self.broll_path else None,
+            "render_plan": asdict(self._render_plan) if self._render_plan else None,
+            "render": dict(self._render_report),
         }
         destination = self._available_path(self.output_dir / "highlight_manifest.json")
         destination.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -545,7 +893,7 @@ class NativeRecorder(QThread):
             except OSError as exc:
                 self.status.emit(f"Could not delete clip {clip.name}: {exc}")
 
-    def _finalize_combined_output(self, final_output: Path) -> None:
+    def _finalize_combined_output(self, final_output: Path, *, cleanup: bool = True) -> None:
         clip_paths = {str(path.resolve()) for path in self._clips}
         for incident in self.incidents:
             output_path = incident.output_path
@@ -557,7 +905,8 @@ class NativeRecorder(QThread):
                 resolved = str(output_path)
             if resolved in clip_paths:
                 incident.output_path = str(final_output)
-        self._cleanup_clips()
+        if cleanup:
+            self._cleanup_clips()
 
     def _combine_clips(self, *, force: bool = False) -> Path | None:
         if not self._clips or (self._stop and not force):
@@ -569,7 +918,7 @@ class NativeRecorder(QThread):
             )
             if destination.resolve() != self._clips[0].resolve():
                 shutil.copy2(self._clips[0], destination)
-            self._finalize_combined_output(destination)
+            self._finalize_combined_output(destination, cleanup=not self.overlay_enabled)
             return destination
 
         ffmpeg = shutil.which("ffmpeg")
@@ -599,7 +948,7 @@ class NativeRecorder(QThread):
                 pass
             return None
         if result is not None and result.returncode == 0 and combined.exists():
-            self._finalize_combined_output(combined)
+            self._finalize_combined_output(combined, cleanup=not self.overlay_enabled)
             return combined
 
         self.status.emit("Stream-copy concatenation failed; retrying FFmpeg with re-encoding…")
@@ -619,7 +968,7 @@ class NativeRecorder(QThread):
                 pass
             return None
         if result is not None and result.returncode == 0 and combined.exists():
-            self._finalize_combined_output(combined)
+            self._finalize_combined_output(combined, cleanup=not self.overlay_enabled)
             return combined
         stderr = result.stderr[-600:] if result is not None and result.stderr else ""
         self.status.emit(
@@ -655,6 +1004,29 @@ class NativeRecorder(QThread):
                 raise IRacingConnectionError(
                     "No replay is loaded. Launch the replay in iRacing and remain out of the car."
                 )
+            info = getattr(gateway, "track_info", None)
+            if callable(info):
+                try:
+                    details = info()
+                    if isinstance(details, dict):
+                        self.track_name = str(details.get("track_name", ""))
+                except Exception:
+                    self.track_name = ""
+            names = getattr(gateway, "driver_names", None)
+            if callable(names):
+                try:
+                    fetched = names()
+                    if isinstance(fetched, dict):
+                        self._driver_names = fetched
+                except Exception:
+                    self._driver_names = {}
+            self._standings_sampler = StandingsSampler() if (
+                self.overlay_enabled and self.leaderboard_enabled
+            ) else None
+
+            # Real-time B-roll pass; failures are non-fatal and simply remove
+            # the footage from the intro.
+            self._record_broll(gateway, watchers)
 
             for index, incident in enumerate(selected, 1):
                 if self._stop:
@@ -668,6 +1040,19 @@ class NativeRecorder(QThread):
                     raise
                 if clip:
                     self._clips.append(clip)
+                    self._clip_sources.append((incident, clip))
+                    incident.metadata["native_clip_path"] = str(clip)
+                    # An explicit edit (including clearing the cell) wins over
+                    # the camera/driver map; only untouched events are seeded.
+                    if not incident.drivers_edited and not incident.driver_names:
+                        seeded = []
+                        for car_idx in (incident.car_idx, incident.car_idx_b):
+                            if car_idx is None or car_idx < 0:
+                                continue
+                            name = self._driver_names.get(car_idx, "")
+                            if name and name != "Unknown":
+                                seeded.append(name)
+                        incident.driver_names = seeded
                 self.event_done.emit(incident)
                 self.progress.emit(index, len(selected))
 
@@ -677,7 +1062,9 @@ class NativeRecorder(QThread):
                     self.status.emit(
                         "Recording stopped safely. Combining completed native clips into a highlight video…"
                     )
-                    final_output = self._combine_clips(force=True)
+                    final_output = self._post_combine(
+                        self._combine_clips(force=True), force=True
+                    )
                     if final_output:
                         self.status.emit(f"Highlight output created: {final_output}")
                     else:
@@ -687,14 +1074,16 @@ class NativeRecorder(QThread):
                 else:
                     self.status.emit("Recording cancelled. No native clips were completed.")
             else:
-                final_output = self._combine_clips()
+                final_output = self._post_combine(self._combine_clips())
                 if self._stop:
                     self.was_cancelled = True
                     if self._clips and not final_output:
                         self.status.emit(
                             "Recording stopped safely. Combining completed native clips into a highlight video…"
                         )
-                        final_output = self._combine_clips(force=True)
+                        final_output = self._post_combine(
+                            self._combine_clips(force=True), force=True
+                        )
                     if final_output:
                         self.status.emit(f"Highlight output created: {final_output}")
                     elif self._clips:
