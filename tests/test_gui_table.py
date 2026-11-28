@@ -191,6 +191,49 @@ class EventTableTests(unittest.TestCase):
 
         self.assertEqual(2, self.window.table.rowCount())
 
+    def test_race_start_filter_key_and_checkbox(self):
+        event = Incident(
+            time=1.0,
+            frame=100,
+            session_num=2,
+            kind="Race start",
+            severity="Info",
+            description="Race start",
+            source="Race start detector",
+        )
+        self.assertEqual("race_start", self.window._filter_key(event))
+        self.window.chk_race_start.setChecked(False)
+        self.window._add_event(event)
+        self.assertEqual(1, self.window.table.rowCount())
+        checkbox = self.window.table.cellWidget(0, 0)
+        self.assertFalse(checkbox.isChecked())
+
+    def test_race_start_not_collapsed_by_proximity(self):
+        race_start = Incident(
+            time=10.0,
+            frame=600,
+            session_num=0,
+            car_idx=3,
+            kind="Race start",
+            severity="Info",
+            description="Race start",
+            source="Race start detector",
+        )
+        nearby_hint = self._hint()
+        self.window._add_event(race_start)
+        self.window._add_event(nearby_hint)
+        self.assertEqual(2, self.window.table.rowCount())
+
+    def test_camera_picker_preserves_manual_group(self):
+        self.window._set_camera_group_options(self.window.camera_group_combo, 7)
+        self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
+        self.window._apply_camera_groups([
+            {"group_num": 1, "name": "TV1"},
+            {"group_num": 7, "name": "Chase"},
+        ])
+        self.assertEqual(7, self.window._camera_group_value(self.window.camera_group_combo))
+        self.assertIn("7: Chase", self.window.camera_group_combo.currentText())
+
     def test_hint_evidence_shows_its_description(self):
         hint = Incident(
             time=1.0,

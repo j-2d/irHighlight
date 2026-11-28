@@ -268,7 +268,7 @@ class IRacingGateway:
         try:
             info = self.value("CameraInfo", None)
         except Exception:
-            return {}
+            return []
         if not info:
             return []
 
@@ -487,6 +487,11 @@ class PreflightWorker(QThread):
                 free_bytes = shutil.disk_usage(disk_probe or Path.home()).free
             except OSError:
                 free_bytes = None
+            camera_groups: list[dict[str, Any]] = []
+            try:
+                camera_groups = gateway.camera_groups()
+            except Exception:
+                camera_groups = []
             report = {
                 "connected": True,
                 "replay_loaded": state.has_replay,
@@ -499,6 +504,7 @@ class PreflightWorker(QThread):
                 "ffmpeg_available": bool(shutil.which("ffmpeg")),
                 "vidcap_enabled": _optional_bool(gateway, "vidcap_enabled", True),
                 "vidcap_active": _optional_bool(gateway, "vidcap_active", False),
+                "camera_groups": camera_groups,
             }
             if not report["vidcap_enabled"]:
                 self.status.emit(

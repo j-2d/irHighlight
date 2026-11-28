@@ -189,25 +189,44 @@ class NativeRecorder(QThread):
                 return candidate
             index += 1
 
-    def _wait_for_end_frame(self, gateway: IRacingGateway, end_frame: int,
-                            start_frame: int) -> bool:
+    def _wait_for_end_frame(
+        self,
+        gateway: IRacingGateway,
+        end_frame: int,
+        start_frame: int,
+        *,
+        handoff_frame: int | None = None,
+        handoff_callback=None,
+    ) -> tuple[bool, dict[str, object]]:
         expected_duration = max(1.0, (end_frame - start_frame) / 60.0)
         deadline = time.monotonic() + expected_duration + 25.0
         last_frame: int | None = None
         last_change = time.monotonic()
         zero_end_polls = 0
+        handoff_result: dict[str, object] = {}
+        handoff_done = handoff_frame is None
         while time.monotonic() < deadline:
             if self._stop:
-                return False
+                return False, handoff_result
             state = gateway.replay_state()
+            if not handoff_done and handoff_frame is not None and state.frame >= handoff_frame:
+                if handoff_callback is not None:
+                    try:
+                        result = handoff_callback(state)
+                        if isinstance(result, dict):
+                            handoff_result = result
+                    except Exception as exc:
+                        handoff_result = {"handoff_applied": False, "handoff_error": str(exc)}
+                        self.status.emit(f"Camera handoff failed: {exc}")
+                handoff_done = True
             if state.frame >= end_frame:
-                return True
+                return True, handoff_result
             # A single zero can be a transient SDK reading; require two
             # consecutive polls before treating it as the end of the tape.
             if state.frame_end == 0 and state.frame > start_frame:
                 zero_end_polls += 1
                 if zero_end_polls >= 2:
-                    return True
+                    return True, handoff_result
             else:
                 zero_end_polls = 0
             if state.frame != last_frame:
@@ -240,6 +259,74 @@ class NativeRecorder(QThread):
             )
             gateway.set_incident_camera(self.camera_group, self.camera_index)
 
+    @staticmethod
+    def _camera_plan(incident: Incident) -> dict | None:
+        plan = incident.metadata.get("camera_plan") if isinstance(incident.metadata, dict) else None
+        return plan if isinstance(plan, dict) else None
+
+    def _apply_camera_plan_start(
+        self, gateway: IRacingGateway, incident: Incident, index: int, total: int
+    ) -> dict[str, object]:
+        plan = self._camera_plan(incident) or {}
+        start = plan.get("start_camera") if isinstance(plan.get("start_camera"), dict) else {}
+        group = max(1, int(start.get("group", self.camera_group)))
+        camera_index = max(0, int(start.get("camera_index", self.camera_index)))
+        car_idx = incident.car_idx
+        self.status.emit(
+            f"Clip {index}/{total}: applying race-start camera group {group}, camera {camera_index}…"
+        )
+        try:
+            gateway.set_camera(group=group, camera=camera_index, car_idx=car_idx)
+            return {"start_camera_applied": True, "start_camera": {"group": group, "camera_index": camera_index}}
+        except IRacingConnectionError as exc:
+            self.status.emit(
+                f"Clip {index}/{total}: race-start camera unavailable ({exc}); falling back to configured incident camera."
+            )
+            self._apply_camera(gateway, index, total)
+            return {
+                "start_camera_applied": False,
+                "start_camera_error": str(exc),
+                "start_camera_fallback": "incident_camera",
+            }
+
+    def _handoff_trigger_frame(self, incident: Incident, start_frame: int, end_frame: int) -> int | None:
+        plan = self._camera_plan(incident)
+        if not plan:
+            return None
+        trigger = plan.get("handoff_trigger")
+        if not isinstance(trigger, dict):
+            return None
+        frame = trigger.get("frame")
+        if frame is None:
+            return None
+        try:
+            target = int(frame)
+        except (TypeError, ValueError):
+            return None
+        return max(start_frame, min(end_frame, target))
+
+    def _apply_camera_handoff(
+        self, gateway: IRacingGateway, incident: Incident, index: int, total: int
+    ) -> dict[str, object]:
+        plan = self._camera_plan(incident) or {}
+        handoff = str(plan.get("handoff", "none"))
+        if handoff != "incident_auto_shot":
+            return {"handoff": handoff, "handoff_applied": False}
+        group = max(1, int((plan.get("handoff_camera") or {}).get("group", self.camera_group)))
+        camera_index = max(0, int((plan.get("handoff_camera") or {}).get("camera_index", self.camera_index)))
+        car_idx = incident.car_idx
+        self.status.emit(f"Clip {index}/{total}: switching to incident auto-shot at handoff trigger…")
+        try:
+            gateway.set_auto_shot_camera(group=group, camera=camera_index, car_idx=car_idx)
+            return {
+                "handoff": handoff,
+                "handoff_applied": True,
+                "handoff_camera": {"group": group, "camera_index": camera_index},
+            }
+        except IRacingConnectionError as exc:
+            self.status.emit(f"Clip {index}/{total}: handoff camera failed ({exc}); keeping current camera.")
+            return {"handoff": handoff, "handoff_applied": False, "handoff_error": str(exc)}
+
     def _record_one(
         self,
         gateway: IRacingGateway,
@@ -270,11 +357,15 @@ class NativeRecorder(QThread):
             f"Clip {index}/{total}: seeking frame {start_frame:,} "
             f"(incident at {event_frame:,})…"
         )
+        camera_plan = self._camera_plan(incident)
+        camera_execution: dict[str, object] = {"plan": camera_plan} if camera_plan else {}
+        handoff_frame = self._handoff_trigger_frame(incident, start_frame, end_frame)
+
         gateway.pause()
         # iRacing's special "at incident" camera target is most reliable when
         # selected while the replay head is actually on that marker. Select it
         # there, then rewind to the requested pre-roll without changing focus.
-        if self.auto_camera and start_frame != event_frame:
+        if camera_plan is None and self.auto_camera and start_frame != event_frame:
             gateway.seek_absolute_frame(event_frame)
             at_event = wait_for_frame(
                 gateway, event_frame, timeout=12.0, stop_requested=lambda: self._stop
@@ -296,7 +387,9 @@ class NativeRecorder(QThread):
         if self._stop:
             return None
 
-        if self.auto_camera and start_frame == event_frame:
+        if camera_plan is not None:
+            camera_execution.update(self._apply_camera_plan_start(gateway, incident, index, total))
+        elif self.auto_camera and start_frame == event_frame:
             self._apply_camera(gateway, index, total)
         if self.settle_seconds:
             time.sleep(self.settle_seconds)
@@ -312,6 +405,7 @@ class NativeRecorder(QThread):
         gateway.start_video_capture()
         self._capture_active = True
         reached_end = False
+        handoff_result: dict[str, object] = {}
         try:
             active_check = getattr(gateway, "vidcap_active", None)
             if callable(active_check):
@@ -330,7 +424,13 @@ class NativeRecorder(QThread):
             if self.settle_seconds:
                 time.sleep(self.settle_seconds)
             gateway.play()
-            reached_end = self._wait_for_end_frame(gateway, end_frame, start_frame)
+            reached_end, handoff_result = self._wait_for_end_frame(
+                gateway,
+                end_frame,
+                start_frame,
+                handoff_frame=handoff_frame,
+                handoff_callback=lambda _state: self._apply_camera_handoff(gateway, incident, index, total),
+            )
         finally:
             # Explicit stop is important: toggle commands can accidentally
             # start a second capture after a partial failure.
@@ -340,6 +440,13 @@ class NativeRecorder(QThread):
                 if self._capture_active:
                     gateway.end_video_capture()
                     self._capture_active = False
+
+        if handoff_result:
+            camera_execution.update(handoff_result)
+        if camera_execution:
+            incident.metadata.setdefault("recording", {})
+            if isinstance(incident.metadata["recording"], dict):
+                incident.metadata["recording"].update(camera_execution)
 
         if not reached_end:
             self.status.emit(f"Clip {index}/{total}: recording stopped early.")

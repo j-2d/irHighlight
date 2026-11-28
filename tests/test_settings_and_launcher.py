@@ -12,13 +12,14 @@ class SettingsStoreTests(unittest.TestCase):
     def test_round_trip_and_filter_merge(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = SettingsStore(Path(temporary) / "settings.json")
-            settings = AppSettings(pre_roll=4.5, filters={"spin": False})
+            settings = AppSettings(pre_roll=4.5, filters={"spin": False, "race_start": False})
             store.save(settings)
 
             loaded = store.load()
 
         self.assertEqual(4.5, loaded.pre_roll)
         self.assertFalse(loaded.filters["spin"])
+        self.assertFalse(loaded.filters["race_start"])
         self.assertIn("replay_marker", loaded.filters)
 
     def test_corrupt_file_uses_defaults(self):
@@ -63,11 +64,19 @@ class SettingsStoreTests(unittest.TestCase):
             "camera_group": -5,
             "hint_playback_speed": 99,  # obsolete key from older settings files
             "auto_camera": "yes",
+            "race_start_camera_group": 0,
+            "race_start_corner_mode": "bad",
+            "race_start_handoff": "bad",
+            "race_start_search_seconds": 9999,
         })
         self.assertEqual(12.0, settings.pre_roll)
         self.assertEqual(90.0, settings.post_roll)
         self.assertEqual(1, settings.camera_group)
         self.assertTrue(settings.auto_camera)
+        self.assertEqual(1, settings.race_start_camera_group)
+        self.assertEqual("heuristic", settings.race_start_corner_mode)
+        self.assertEqual("incident_auto_shot", settings.race_start_handoff)
+        self.assertEqual(300.0, settings.race_start_search_seconds)
         self.assertFalse(hasattr(settings, "hint_playback_speed"))
 
     def test_legacy_video_folder_is_migrated_to_the_current_default(self):

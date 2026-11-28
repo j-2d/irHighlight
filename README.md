@@ -7,8 +7,9 @@ Windows desktop app for finding incident moments in an iRacing replay and record
 - Finds the replay's built-in iRacing incident markers using the supported replay SDK commands.
 - Stops honestly when iRacing's incident search starts advancing five seconds at a time, which is what the search does once no marker remains; those playback steps are not recorded as incidents.
 - Optionally scans replay telemetry for clearly labelled **candidate** spins, off-tracks, acceleration spikes, and close passes.
+- Can add a synthetic **Race start** event. It can use a manual race-start mark or an auto-detect heuristic, then hold a selected far/wide camera until a manual/heuristic first-corner handoff and switch to incident auto-shot.
 - Lets you review, include/exclude, seek to, and configure each event in a PySide6 GUI.
-- Seeks by replay frame, applies iRacing's incident auto-shot camera, and starts/stops native video capture through SDK broadcast commands.
+- Seeks by replay frame, applies camera plans, and starts/stops native video capture through SDK broadcast commands.
 - Copies native clips to the selected output folder, writes `highlight_manifest.json`, and combines clips with FFmpeg when available.
 
 ## Important limitations
@@ -16,7 +17,8 @@ Windows desktop app for finding incident moments in an iRacing replay and record
 - `.rpy` is a proprietary replay format. The app **does not decode it directly**. iRacing must load the replay before the app can find or record events.
 - “Official” means an incident marker present in the replay tape. The SDK does not expose a complete typed steward log for every car, so the app does not invent a contact/off-track classification for those markers.
 - Telemetry hints are not confirmed incidents. They are optional review candidates and may include false positives.
-- Replay/camera broadcasts only work while you are out of the car.
+- Race start detection and first-corner heuristics are best-effort. Use **Mark race start** / **Mark first corner** when auto-detection picks the wrong point; manual marks override heuristics.
+- Replay/camera broadcasts only work while you are out of the car. Camera switching during native capture depends on iRacing broadcast behavior; if handoff fails, the clip is preserved and the failure is recorded in the manifest.
 - The incident search moves forward through the tape, so a marker located exactly at frame 0 cannot be reported.
 - Replay time-to-frame conversions assume 60 fps; tapes recorded at a different tick rate may need adjusted pre-roll/post-roll values.
 - iRacing has no supported SDK command to open a `.rpy` by path. Load the replay in iRacing first, then use the recorder while iRacing stays open.
@@ -45,9 +47,10 @@ python main.py
 1. Launch iRacing, sign in, and load the replay you want to review. Stay out of the car / in replay-spectator mode.
 2. Open the app and click **Check iRacing** to confirm the live SDK connection and replay state.
 3. Click **Find official incidents** to collect iRacing's replay incident markers.
-4. Review the event table. Optionally click **Find optional telemetry hints** for more candidates.
-5. Adjust pre-roll, post-roll, output folder, native video folder, and camera settings.
-6. Select desired events and click **Record selected native highlights**.
+4. Optionally click **Add race start event**. Use **Mark race start** / **Mark first corner** for manual overrides, or leave auto-detect enabled for a heuristic race-start/first-corner pass.
+5. Review the event table. Optionally click **Find optional telemetry hints** for more candidates.
+6. Adjust pre-roll, post-roll, output folder, native video folder, and camera settings. For race-start clips, set the far camera group/index.
+7. Select desired events and click **Record selected native highlights**.
 
 The recorder controls replay position, playback, camera selection, and native capture through iRacing's SDK. Avoid changing replay controls while a recording run is active. **Stop safely** pauses playback and ends any active native capture before returning control.
 

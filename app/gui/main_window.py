@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QBrush, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -38,6 +39,7 @@ from app.core.sdk_client import (
     ReplayJumpWorker,
     TelemetryHintScanner,
 )
+from app.core.race_start import ManualRaceCorner, ManualRaceStart, RaceStartScanner
 from app.core.settings import AppSettings, SettingsStore, default_output_dir, default_video_dir
 
 HINT_SCAN_PLAYBACK_SPEED = 16
@@ -85,8 +87,11 @@ class MainWindow(QMainWindow):
         self.preflight_worker: PreflightWorker | None = None
         self.scanner: OfficialIncidentScanner | None = None
         self.hint_scanner: TelemetryHintScanner | None = None
+        self.race_start_scanner: RaceStartScanner | None = None
         self.jump_worker: ReplayJumpWorker | None = None
         self.recorder: NativeRecorder | None = None
+        self._manual_race_start: ManualRaceStart | None = None
+        self._manual_race_corner: ManualRaceCorner | None = None
 
         self._build_ui()
         self._apply_settings(self.settings_store.load())
@@ -144,29 +149,73 @@ class MainWindow(QMainWindow):
         video_btn = QPushButton("Native video folder…")
         video_btn.clicked.connect(self._browse_video_dir)
         self.auto_camera = QCheckBox("Use incident auto-shot camera")
-        self.camera_group = QSpinBox()
-        self.camera_group.setRange(1, 99)
+        self.camera_group_combo = QComboBox()
+        self.camera_group_combo.setEditable(True)
+        self.camera_group_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.camera_group_combo.setMinimumWidth(220)
+        self.camera_group_combo.currentIndexChanged.connect(self._sync_incident_camera_fields)
         self.camera_index = QSpinBox()
         self.camera_index.setRange(0, 99)
+        self._camera_groups: list[dict[str, object]] = []
+        self._set_camera_group_options(self.camera_group_combo, 1)
 
         settings_grid.addWidget(QLabel("Clip timing:"), 0, 0)
         settings_grid.addWidget(self.pre, 0, 1)
         settings_grid.addWidget(self.post, 0, 2)
         settings_grid.addWidget(self.auto_camera, 0, 3)
-        settings_grid.addWidget(QLabel("Camera group:"), 0, 4)
-        settings_grid.addWidget(self.camera_group, 0, 5)
-        settings_grid.addWidget(QLabel("Camera:"), 0, 6)
-        settings_grid.addWidget(self.camera_index, 0, 7)
+        settings_grid.addWidget(QLabel("Incident camera:"), 0, 4)
+        settings_grid.addWidget(self.camera_group_combo, 0, 5, 1, 2)
+        settings_grid.addWidget(QLabel("Camera idx:"), 0, 7)
+        settings_grid.addWidget(self.camera_index, 0, 8)
         settings_grid.addWidget(QLabel("Output:"), 1, 0)
-        settings_grid.addWidget(self.output, 1, 1, 1, 6)
-        settings_grid.addWidget(output_btn, 1, 7)
+        settings_grid.addWidget(self.output, 1, 1, 1, 7)
+        settings_grid.addWidget(output_btn, 1, 8)
         settings_grid.addWidget(QLabel("iRacing video folder:"), 2, 0)
-        settings_grid.addWidget(self.video_dir, 2, 1, 1, 6)
-        settings_grid.addWidget(video_btn, 2, 7)
+        settings_grid.addWidget(self.video_dir, 2, 1, 1, 7)
+        settings_grid.addWidget(video_btn, 2, 8)
         layout.addWidget(settings_box)
+
+        race_box = QGroupBox("Race start clip")
+        race_grid = QGridLayout(race_box)
+        self.race_start_enabled = QCheckBox("Enable race start synthetic event")
+        self.race_start_auto_detect = QCheckBox("Auto-detect race start")
+        self.race_start_camera_combo = QComboBox()
+        self.race_start_camera_combo.setEditable(True)
+        self.race_start_camera_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.race_start_camera_combo.setMinimumWidth(220)
+        self.race_start_camera_combo.currentIndexChanged.connect(self._sync_race_start_camera_fields)
+        self.race_start_camera_index = QSpinBox()
+        self.race_start_camera_index.setRange(0, 99)
+        self._set_camera_group_options(self.race_start_camera_combo, 1)
+        self.mark_race_start_btn = QPushButton("Mark race start")
+        self.mark_race_start_btn.clicked.connect(self._mark_race_start)
+        self.mark_race_corner_btn = QPushButton("Mark first corner")
+        self.mark_race_corner_btn.clicked.connect(self._mark_race_corner)
+        self.clear_race_marks_btn = QPushButton("Clear marks")
+        self.clear_race_marks_btn.clicked.connect(self._clear_race_marks)
+        self.race_start_scan_btn = QPushButton("Add race start event")
+        self.race_start_scan_btn.clicked.connect(self._start_race_start_scan)
+        self.refresh_cameras_btn = QPushButton("Refresh cameras")
+        self.refresh_cameras_btn.clicked.connect(self._refresh_camera_groups)
+        self.race_start_status = QLabel("No race start marks")
+        self.race_start_status.setWordWrap(True)
+        race_grid.addWidget(self.race_start_enabled, 0, 0, 1, 2)
+        race_grid.addWidget(self.race_start_auto_detect, 0, 2, 1, 2)
+        race_grid.addWidget(QLabel("Far camera:"), 1, 0)
+        race_grid.addWidget(self.race_start_camera_combo, 1, 1, 1, 2)
+        race_grid.addWidget(QLabel("Camera idx:"), 1, 3)
+        race_grid.addWidget(self.race_start_camera_index, 1, 4)
+        race_grid.addWidget(self.mark_race_start_btn, 2, 0)
+        race_grid.addWidget(self.mark_race_corner_btn, 2, 1)
+        race_grid.addWidget(self.clear_race_marks_btn, 2, 2)
+        race_grid.addWidget(self.race_start_scan_btn, 2, 3)
+        race_grid.addWidget(self.refresh_cameras_btn, 2, 4)
+        race_grid.addWidget(self.race_start_status, 3, 0, 1, 5)
+        layout.addWidget(race_box)
 
         filters_box = QGroupBox("Event sources and filters")
         filters_layout = QHBoxLayout(filters_box)
+        self.chk_race_start = QCheckBox("Race start")
         self.chk_marker = QCheckBox("Replay markers")
         self.chk_player_incident = QCheckBox("Player count changes")
         self.chk_spin = QCheckBox("Spins")
@@ -174,6 +223,7 @@ class MainWindow(QMainWindow):
         self.chk_offtrack = QCheckBox("Off-tracks")
         self.chk_nearmiss = QCheckBox("Near misses")
         self.filter_checkboxes = {
+            "race_start": self.chk_race_start,
             "replay_marker": self.chk_marker,
             "player_incident": self.chk_player_incident,
             "spin": self.chk_spin,
@@ -258,9 +308,14 @@ class MainWindow(QMainWindow):
         self.output.setText(settings.output_dir)
         self.video_dir.setText(settings.video_dir)
         self.auto_camera.setChecked(settings.auto_camera)
-        self.camera_group.setValue(settings.camera_group)
+        self._set_camera_group_options(self.camera_group_combo, settings.camera_group)
         self.camera_index.setValue(settings.camera_index)
+        self.race_start_enabled.setChecked(settings.race_start_enabled)
+        self.race_start_auto_detect.setChecked(settings.race_start_auto_detect)
+        self._set_camera_group_options(self.race_start_camera_combo, settings.race_start_camera_group)
+        self.race_start_camera_index.setValue(settings.race_start_camera_index)
         filters = settings.filters
+        self.chk_race_start.setChecked(filters.get("race_start", True))
         self.chk_marker.setChecked(filters.get("replay_marker", True))
         self.chk_player_incident.setChecked(filters.get("player_incident", True))
         self.chk_spin.setChecked(filters.get("spin", True))
@@ -275,9 +330,14 @@ class MainWindow(QMainWindow):
             output_dir=self.output.text().strip() or str(default_output_dir()),
             video_dir=self.video_dir.text().strip() or str(default_video_dir()),
             auto_camera=self.auto_camera.isChecked(),
-            camera_group=self.camera_group.value(),
+            camera_group=self._camera_group_value(self.camera_group_combo),
             camera_index=self.camera_index.value(),
+            race_start_enabled=self.race_start_enabled.isChecked(),
+            race_start_auto_detect=self.race_start_auto_detect.isChecked(),
+            race_start_camera_group=self._camera_group_value(self.race_start_camera_combo),
+            race_start_camera_index=self.race_start_camera_index.value(),
             filters={
+                "race_start": self.chk_race_start.isChecked(),
                 "replay_marker": self.chk_marker.isChecked(),
                 "player_incident": self.chk_player_incident.isChecked(),
                 "spin": self.chk_spin.isChecked(),
@@ -328,6 +388,185 @@ class MainWindow(QMainWindow):
         self.preflight_worker.finished.connect(lambda: self._finish_activity("preflight"))
         self.preflight_worker.start()
 
+    @staticmethod
+    def _camera_group_value(combo: QComboBox) -> int:
+        data = combo.currentData()
+        if data is not None:
+            try:
+                return max(1, int(data))
+            except (TypeError, ValueError):
+                pass
+        text = combo.currentText().strip()
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits:
+            try:
+                return max(1, int(digits))
+            except ValueError:
+                pass
+        return 1
+
+    def _set_camera_group_options(self, combo: QComboBox, selected_group: int) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        selected_group = max(1, int(selected_group))
+        groups = self._camera_groups or []
+        seen: set[int] = set()
+        for group in groups:
+            try:
+                group_num = max(1, int(group.get("group_num", 0)))
+            except (TypeError, ValueError):
+                continue
+            if group_num in seen:
+                continue
+            seen.add(group_num)
+            name = str(group.get("name") or "").strip()
+            label = f"{group_num}: {name}" if name else f"Group {group_num}"
+            combo.addItem(label, group_num)
+        if selected_group not in seen:
+            combo.addItem(f"Group {selected_group} (manual)", selected_group)
+        idx = combo.findData(selected_group)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _sync_incident_camera_fields(self) -> None:
+        self._camera_group_value(self.camera_group_combo)
+
+    def _sync_race_start_camera_fields(self) -> None:
+        self._camera_group_value(self.race_start_camera_combo)
+
+    def _apply_camera_groups(self, groups: list[dict[str, object]]) -> None:
+        if not isinstance(groups, list):
+            return
+        normalized: list[dict[str, object]] = []
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            try:
+                group_num = int(group.get("group_num", 0))
+            except (TypeError, ValueError):
+                continue
+            if group_num < 1:
+                continue
+            normalized.append(
+                {
+                    "group_num": group_num,
+                    "name": str(group.get("name") or "").strip(),
+                }
+            )
+        normalized.sort(key=lambda item: int(item["group_num"]))
+        self._camera_groups = normalized
+        self._set_camera_group_options(self.camera_group_combo, self._camera_group_value(self.camera_group_combo))
+        self._set_camera_group_options(
+            self.race_start_camera_combo, self._camera_group_value(self.race_start_camera_combo)
+        )
+        if normalized:
+            self._log(f"Loaded {len(normalized)} camera group(s) from iRacing.")
+
+    def _refresh_camera_groups(self) -> None:
+        gateway = None
+        try:
+            gateway = IRacingGateway()
+            gateway.connect()
+            groups = gateway.camera_groups()
+            self._apply_camera_groups(groups)
+            if not groups:
+                self._log("No camera groups were returned by iRacing; keeping manual group entry.")
+        except Exception as exc:
+            self._show_error(str(exc))
+        finally:
+            if gateway is not None:
+                try:
+                    gateway.close()
+                except Exception:
+                    pass
+
+    def _current_replay_state(self):
+        gateway = None
+        try:
+            gateway = IRacingGateway()
+            gateway.connect()
+            return gateway.replay_state()
+        except Exception as exc:
+            self._show_error(str(exc))
+            return None
+        finally:
+            if gateway is not None:
+                try:
+                    gateway.close()
+                except Exception:
+                    pass
+
+    def _mark_race_start(self) -> None:
+        state = self._current_replay_state()
+        if state is None or not state.has_replay:
+            self._show_error("No replay is loaded in iRacing.")
+            return
+        self._manual_race_start = ManualRaceStart(
+            frame=state.frame,
+            session_num=state.session_num,
+            session_time=state.session_time,
+        )
+        self.race_start_status.setText(f"Manual race start: frame {state.frame:,}, session {state.session_num}")
+        self._log(f"Marked race start at frame {state.frame:,}.")
+
+    def _mark_race_corner(self) -> None:
+        state = self._current_replay_state()
+        if state is None or not state.has_replay:
+            self._show_error("No replay is loaded in iRacing.")
+            return
+        self._manual_race_corner = ManualRaceCorner(frame=state.frame)
+        self.race_start_status.setText(f"Manual first corner: frame {state.frame:,}")
+        self._log(f"Marked first corner/handoff at frame {state.frame:,}.")
+
+    def _clear_race_marks(self) -> None:
+        self._manual_race_start = None
+        self._manual_race_corner = None
+        self.race_start_status.setText("No race start marks")
+        self._log("Cleared manual race start/corner marks.")
+
+    def _start_race_start_scan(self) -> None:
+        if self._activity:
+            return
+        if not self.race_start_enabled.isChecked():
+            self._show_error("Race start event is disabled in settings.")
+            return
+        self._save_settings(announce=False)
+        self._begin_activity("race_start")
+        self.progress.setRange(0, 0)
+        self.connection_status.setText("Detecting race start…")
+        self.race_start_scanner = RaceStartScanner(
+            pre_roll=self.pre.value(),
+            post_roll=self.post.value(),
+            auto_detect=self.race_start_auto_detect.isChecked(),
+            manual_start=self._manual_race_start,
+            manual_corner=self._manual_race_corner,
+            camera_group=self._camera_group_value(self.race_start_camera_combo),
+            camera_index=self.race_start_camera_index.value(),
+            handoff="incident_auto_shot",
+        )
+        self.race_start_scanner.status.connect(self._log)
+        self.race_start_scanner.progress.connect(self._official_progress)
+        self.race_start_scanner.incident_found.connect(self._add_event)
+        self.race_start_scanner.error.connect(self._race_start_error)
+        self.race_start_scanner.scan_complete.connect(self._race_start_complete)
+        self.race_start_scanner.finished_scan.connect(lambda: self._finish_activity("race_start"))
+        self.race_start_scanner.start()
+
+    def _race_start_error(self, message: str) -> None:
+        self.connection_status.setText("Race start scan failed")
+        self._show_error(message)
+
+    def _race_start_complete(self, result: object) -> None:
+        events = result[0] if isinstance(result, tuple) and result else result
+        if isinstance(events, list):
+            for event in events:
+                if isinstance(event, Incident):
+                    self._add_event(event)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        self.connection_status.setText("Race start ready")
+
     def _preflight_checked(self, report: object) -> None:
         details = report if isinstance(report, dict) else {}
         if details.get("vidcap_enabled") is False:
@@ -341,6 +580,9 @@ class MainWindow(QMainWindow):
             self._log(f"Native video folder: {video}")
         if details.get("vidcap_active"):
             self._log("iRacing is already recording a native video clip.")
+        camera_groups = details.get("camera_groups")
+        if isinstance(camera_groups, list):
+            self._apply_camera_groups(camera_groups)
 
     def _preflight_error(self, message: str) -> None:
         self.connection_status.setText("iRacing unavailable")
@@ -459,6 +701,8 @@ class MainWindow(QMainWindow):
         self._finish_activity("hints")
 
     def _filter_key(self, event: Incident) -> str:
+        if event.source == "Race start detector" or event.kind == "Race start":
+            return "race_start"
         if event.source == "iRacing replay marker":
             return "replay_marker"
         if event.kind == "Player incident count":
@@ -518,10 +762,12 @@ class MainWindow(QMainWindow):
         unknown car index is never assumed to be the same car.
         """
 
-        if event.source == "iRacing replay marker":
+        if event.source in {"iRacing replay marker", "Race start detector"}:
             return False
 
         for existing in self.incidents:
+            if existing.source == "Race start detector":
+                continue
             if (
                 existing.session_num is not None
                 and event.session_num is not None
@@ -653,7 +899,7 @@ class MainWindow(QMainWindow):
         self.jump_worker = ReplayJumpWorker(
             event,
             auto_camera=self.auto_camera.isChecked(),
-            camera_group=self.camera_group.value(),
+            camera_group=self._camera_group_value(self.camera_group_combo),
             camera_index=self.camera_index.value(),
         )
         self.jump_worker.status.connect(self._log)
@@ -702,7 +948,7 @@ class MainWindow(QMainWindow):
             self.output.text().strip(),
             video_dir=self.video_dir.text().strip(),
             auto_camera=self.auto_camera.isChecked(),
-            camera_group=self.camera_group.value(),
+            camera_group=self._camera_group_value(self.camera_group_combo),
             camera_index=self.camera_index.value(),
         )
         self.recorder.status.connect(self._log)
@@ -774,6 +1020,11 @@ class MainWindow(QMainWindow):
         self.preflight_btn.setEnabled(not busy)
         self.scan_btn.setEnabled(not busy)
         self.hints_btn.setEnabled(not busy)
+        self.race_start_scan_btn.setEnabled(not busy)
+        self.mark_race_start_btn.setEnabled(not busy)
+        self.mark_race_corner_btn.setEnabled(not busy)
+        self.clear_race_marks_btn.setEnabled(not busy)
+        self.refresh_cameras_btn.setEnabled(not busy)
         self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
         self.record_btn.setEnabled(not busy and has_events)
         self.stop_btn.setEnabled(busy)
@@ -784,6 +1035,8 @@ class MainWindow(QMainWindow):
             self.scanner.stop()
         if self.hint_scanner and self.hint_scanner.isRunning():
             self.hint_scanner.stop()
+        if self.race_start_scanner and self.race_start_scanner.isRunning():
+            self.race_start_scanner.stop()
         if self.jump_worker and self.jump_worker.isRunning():
             self.jump_worker.stop()
         if self.recorder and self.recorder.isRunning():
@@ -797,6 +1050,7 @@ class MainWindow(QMainWindow):
             self.preflight_worker,
             self.scanner,
             self.hint_scanner,
+            self.race_start_scanner,
             self.jump_worker,
             self.recorder,
         )
