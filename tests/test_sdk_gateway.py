@@ -1,21 +1,78 @@
-import importlib.util
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.core import sdk_client
 from app.core.models import Incident, ReplayState
+from app.core.sdk_client import IRacingConnectionError
 
 
-PYSIDE_AVAILABLE = importlib.util.find_spec("PySide6") is not None
+class FakeClock:
+    """Monotonic clock whose sleep advances time without blocking the test."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(0.0, float(seconds))
 
 
-@unittest.skipUnless(PYSIDE_AVAILABLE, "PySide6 is installed with the application dependencies")
+def fake_replay_state(frame=0, frame_end=600, *, session_num=0):
+    return ReplayState(
+        frame=frame,
+        frame_end=frame_end,
+        session_time=frame / 60.0,
+        session_num=session_num,
+        is_playing=False,
+    )
+
+
+class FakePreflightGateway:
+    """Small gateway double for PreflightWorker's checked/error paths."""
+
+    def __init__(self, *, fail=False, replay_loaded=True, enabled=True, active=False,
+                 camera_groups=None):
+        self.fail = fail
+        self.replay_loaded = replay_loaded
+        self.enabled = enabled
+        self.active = active
+        self.groups = list(camera_groups or [])
+        self.closed = False
+
+    def connect(self):
+        if self.fail:
+            raise IRacingConnectionError("SDK unavailable")
+
+    def close(self):
+        self.closed = True
+
+    def replay_state(self):
+        if self.replay_loaded:
+            return fake_replay_state(frame=60, frame_end=540)
+        return fake_replay_state(frame=0, frame_end=0)
+
+    def vidcap_enabled(self):
+        return self.enabled
+
+    def vidcap_active(self):
+        return self.active
+
+    def camera_groups(self):
+        return self.groups
+
+
 class IRacingGatewayTests(unittest.TestCase):
     def setUp(self):
         from app.core.sdk_client import IRacingGateway
 
         class RpyPosMode:
             begin = 0
+            current = 1
 
         class RpySrchMode:
             next_incident = 9
@@ -100,11 +157,15 @@ class IRacingGatewayTests(unittest.TestCase):
                 return -1
 
         self.fake_sdk = FakeSDK
+        self.fake_module = FakeModule
         self.gateway = IRacingGateway(sdk_factory=FakeSDK, irsdk_module=FakeModule)
 
     def test_current_position_seek_uses_current_mode(self):
         self.gateway.connect()
-        self.gateway.seek_relative_frame(1)
+        with patch.object(self.gateway, "_constant", wraps=self.gateway._constant) as constant:
+            self.gateway.seek_relative_frame(1)
+
+        constant.assert_any_call("RpyPosMode", "current", 1)
         self.assertIn(("seek", 1, 1), self.fake_sdk.latest.calls)
 
     def test_driver_names_parse_driver_info(self):
@@ -175,9 +236,269 @@ class IRacingGatewayTests(unittest.TestCase):
         self.assertIn(("video", 1), calls)
         self.assertIn(("video", 2), calls)
 
+    def test_connect_failure_and_disconnected_sdk_raise(self):
+        class FailingSDK(self.fake_sdk):
+            def startup(self):
+                raise RuntimeError("no shared memory file")
 
-@unittest.skipUnless(PYSIDE_AVAILABLE, "PySide6 is installed with the application dependencies")
+        failing = sdk_client.IRacingGateway(
+            sdk_factory=FailingSDK, irsdk_module=self.fake_module
+        )
+        with self.assertRaisesRegex(IRacingConnectionError, "Could not start"):
+            failing.connect()
+        self.assertFalse(failing.is_connected)
+
+        class DisconnectedSDK(self.fake_sdk):
+            def __init__(self):
+                super().__init__()
+                self.is_connected = False
+
+        disconnected = sdk_client.IRacingGateway(
+            sdk_factory=DisconnectedSDK, irsdk_module=self.fake_module
+        )
+        with self.assertRaisesRegex(IRacingConnectionError, "shared memory"):
+            disconnected.connect()
+        self.assertFalse(disconnected.is_connected)
+
+    def test_command_rejects_zero_return_and_missing_methods(self):
+        self.gateway.connect()
+        self.fake_sdk.latest.replay_set_play_position = lambda *args: 0
+        with self.assertRaisesRegex(IRacingConnectionError, "rejected replay_set_play_position"):
+            self.gateway.seek_absolute_frame(10)
+
+        class NoSeekSDK(self.fake_sdk):
+            replay_set_play_position = None
+
+        missing = sdk_client.IRacingGateway(
+            sdk_factory=NoSeekSDK, irsdk_module=self.fake_module
+        )
+        missing.connect()
+        with self.assertRaisesRegex(IRacingConnectionError, "does not provide"):
+            missing.seek_absolute_frame(10)
+
+        self.gateway._ir = None
+        with self.assertRaisesRegex(IRacingConnectionError, "not connected"):
+            self.gateway.seek_absolute_frame(10)
+
+    def test_malformed_telemetry_arrays_are_ignored(self):
+        self.gateway.connect()
+        self.fake_sdk.latest.values["CarIdxTrackSurface"] = "not an array"
+        self.fake_sdk.latest.values["CarIdxLapDistPct"] = [0.1, "bad", 0.3]
+        self.fake_sdk.latest.values["PlayerCarIdx"] = 4
+
+        sample = self.gateway.telemetry_sample()
+
+        self.assertEqual([], sample.car_track_surfaces)
+        self.assertEqual([], sample.car_lap_dist_pct)
+        self.assertEqual(120, sample.frame)
+        self.assertEqual(4, sample.player_car_idx)
+
+
+class WaitForFrameTests(unittest.TestCase):
+    def test_timeout_returns_none_without_a_stop_request(self):
+        gateway = SimpleNamespace(replay_state=lambda: fake_replay_state(frame=0))
+        clock = FakeClock()
+
+        with patch.object(sdk_client, "time", clock):
+            result = sdk_client.wait_for_frame(gateway, 60, timeout=0.2)
+
+        self.assertIsNone(result)
+        self.assertGreaterEqual(clock.now, 0.2)
+
+    def test_stop_callback_cancels_before_polling(self):
+        polls = []
+
+        class Gateway:
+            def replay_state(self):
+                polls.append("poll")
+                return fake_replay_state(frame=0)
+
+        with patch.object(sdk_client, "time", FakeClock()):
+            result = sdk_client.wait_for_frame(
+                Gateway(), 60, timeout=1.0, stop_requested=lambda: True
+            )
+
+        self.assertIsNone(result)
+        self.assertEqual([], polls)
+
+
 class ReplayJumpWorkerTests(unittest.TestCase):
+    @staticmethod
+    def _incident():
+        return Incident(time=1.0, kind="marker", severity="Official",
+                        description="test", frame=60)
+
+    def test_success_emits_done_and_applies_the_auto_camera(self):
+        from app.core.sdk_client import ReplayJumpWorker
+
+        class Gateway:
+            def __init__(self):
+                self.calls = []
+                self.closed = False
+
+            def connect(self):
+                self.calls.append(("connect",))
+
+            def close(self):
+                self.closed = True
+
+            def replay_state(self):
+                return fake_replay_state(frame=60)
+
+            def pause(self):
+                self.calls.append(("pause",))
+
+            def seek_absolute_frame(self, frame):
+                self.calls.append(("seek", frame))
+
+            def set_incident_auto_camera(self, group, camera):
+                self.calls.append(("auto", group, camera))
+
+            def set_incident_camera(self, group, camera):
+                self.calls.append(("camera", group, camera))
+
+        gateways = []
+
+        def factory():
+            gateway = Gateway()
+            gateways.append(gateway)
+            return gateway
+
+        worker = ReplayJumpWorker(self._incident(), gateway_factory=factory)
+        statuses = []
+        done = []
+        errors = []
+        worker.status.connect(statuses.append)
+        worker.done.connect(done.append)
+        worker.error.connect(errors.append)
+
+        worker.run()
+
+        self.assertEqual([], errors)
+        self.assertEqual(1, len(done))
+        self.assertEqual(60, done[0].frame)
+        self.assertTrue(any("Seeking to frame 60" in line for line in statuses))
+        self.assertIn(("seek", 60), gateways[0].calls)
+        self.assertIn(("auto", 1, 0), gateways[0].calls)
+        self.assertTrue(gateways[0].closed)
+
+    def test_timeout_emits_an_error_not_done(self):
+        from app.core.sdk_client import ReplayJumpWorker
+
+        class Gateway:
+            def __init__(self):
+                self.closed = False
+
+            def connect(self):
+                return None
+
+            def close(self):
+                self.closed = True
+
+            def replay_state(self):
+                return fake_replay_state(frame=0)
+
+            def pause(self):
+                return None
+
+            def seek_absolute_frame(self, frame):
+                return None
+
+        gateways = []
+
+        def factory():
+            gateway = Gateway()
+            gateways.append(gateway)
+            return gateway
+
+        worker = ReplayJumpWorker(self._incident(), gateway_factory=factory)
+        done = []
+        errors = []
+        worker.done.connect(done.append)
+        worker.error.connect(errors.append)
+
+        with patch.object(sdk_client, "time", FakeClock()):
+            worker.run()
+
+        self.assertEqual([], done)
+        self.assertEqual(1, len(errors))
+        self.assertIn("Timed out", errors[0])
+        self.assertTrue(gateways[0].closed)
+
+    def test_connection_error_is_reported_without_done(self):
+        from app.core.sdk_client import ReplayJumpWorker
+
+        class Gateway:
+            def __init__(self):
+                self.closed = False
+
+            def connect(self):
+                raise IRacingConnectionError("no replay session")
+
+            def close(self):
+                self.closed = True
+
+        gateway = Gateway()
+        worker = ReplayJumpWorker(self._incident(), gateway_factory=lambda: gateway)
+        done = []
+        errors = []
+        worker.done.connect(done.append)
+        worker.error.connect(errors.append)
+
+        worker.run()
+
+        self.assertEqual([], done)
+        self.assertEqual(["no replay session"], errors)
+        self.assertTrue(gateway.closed)
+
+    def test_auto_camera_failure_falls_back_to_the_incident_camera(self):
+        from app.core.sdk_client import ReplayJumpWorker
+
+        class Gateway:
+            def __init__(self):
+                self.calls = []
+
+            def connect(self):
+                return None
+
+            def close(self):
+                return None
+
+            def replay_state(self):
+                return fake_replay_state(frame=60)
+
+            def pause(self):
+                return None
+
+            def seek_absolute_frame(self, frame):
+                return None
+
+            def set_incident_auto_camera(self, group, camera):
+                raise IRacingConnectionError("auto-shot unsupported")
+
+            def set_incident_camera(self, group, camera):
+                self.calls.append(("camera", group, camera))
+
+        gateways = []
+
+        def factory():
+            gateway = Gateway()
+            gateways.append(gateway)
+            return gateway
+
+        worker = ReplayJumpWorker(self._incident(), gateway_factory=factory)
+        statuses = []
+        errors = []
+        worker.status.connect(statuses.append)
+        worker.error.connect(errors.append)
+
+        worker.run()
+
+        self.assertEqual([], errors)
+        self.assertEqual([("camera", 1, 0)], gateways[0].calls)
+        self.assertTrue(any("auto-shot camera was unavailable" in line.lower()
+                            for line in statuses))
+
     def test_stop_is_passed_to_frame_wait_and_cancels_quietly(self):
         from app.core.sdk_client import ReplayJumpWorker
 
@@ -189,8 +510,7 @@ class ReplayJumpWorkerTests(unittest.TestCase):
                 return None
 
             def replay_state(self):
-                return ReplayState(frame=0, frame_end=600, session_time=0.0,
-                                   session_num=0, is_playing=False)
+                return fake_replay_state(frame=0)
 
             def pause(self):
                 return None
@@ -204,9 +524,7 @@ class ReplayJumpWorkerTests(unittest.TestCase):
             return None
 
         holder: dict = {}
-        incident = Incident(time=1.0, kind="marker", severity="Official",
-                            description="test", frame=60)
-        worker = ReplayJumpWorker(incident, gateway_factory=Gateway)
+        worker = ReplayJumpWorker(self._incident(), gateway_factory=Gateway)
         errors = []
         worker.error.connect(errors.append)
         worker.stop()
@@ -216,6 +534,67 @@ class ReplayJumpWorkerTests(unittest.TestCase):
         self.assertTrue(callable(holder.get("stop")))
         self.assertTrue(holder["stop"]())
         self.assertEqual([], errors)
+
+
+class PreflightWorkerTests(unittest.TestCase):
+    def test_checked_signal_reports_a_complete_preflight(self):
+        camera_groups = [{"group_num": 1, "name": "TV1"}]
+        gateway = FakePreflightGateway(camera_groups=camera_groups)
+        with tempfile.TemporaryDirectory() as temporary:
+            worker = sdk_client.PreflightWorker(
+                video_dir=temporary, gateway_factory=lambda: gateway
+            )
+            statuses = []
+            checked = []
+            errors = []
+            worker.status.connect(statuses.append)
+            worker.checked.connect(checked.append)
+            worker.error.connect(errors.append)
+
+            with patch.object(sdk_client.shutil, "which", return_value="ffmpeg"), \
+                    patch.object(sdk_client.shutil, "disk_usage",
+                                 return_value=SimpleNamespace(free=10 * 1024 ** 3)):
+                worker.run()
+
+        self.assertEqual([], errors)
+        self.assertEqual(1, len(checked))
+        report = checked[0]
+        self.assertEqual({
+            "connected": True,
+            "replay_loaded": True,
+            "frame": 60,
+            "total_frames": 600,
+            "session_num": 0,
+            "video_dir": temporary,
+            "video_dir_exists": True,
+            "free_bytes": 10 * 1024 ** 3,
+            "ffmpeg_available": True,
+            "vidcap_enabled": True,
+            "vidcap_active": False,
+            "camera_groups": camera_groups,
+        }, report)
+        self.assertTrue(any("Replay at frame 60" in line for line in statuses))
+        self.assertTrue(any("Available disk space" in line for line in statuses))
+        self.assertTrue(gateway.closed)
+
+    def test_connect_failure_emits_error_instead_of_checked(self):
+        gateway = FakePreflightGateway(fail=True)
+        worker = sdk_client.PreflightWorker(
+            video_dir=str(Path.home()), gateway_factory=lambda: gateway
+        )
+        statuses = []
+        checked = []
+        errors = []
+        worker.status.connect(statuses.append)
+        worker.checked.connect(checked.append)
+        worker.error.connect(errors.append)
+
+        worker.run()
+
+        self.assertEqual(["SDK unavailable"], errors)
+        self.assertEqual([], checked)
+        self.assertEqual([], statuses)
+        self.assertTrue(gateway.closed)
 
 
 if __name__ == "__main__":

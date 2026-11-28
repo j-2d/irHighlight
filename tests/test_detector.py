@@ -1,6 +1,6 @@
 import unittest
 
-from app.core.detector import IncidentDetector
+from app.core.detector import IncidentDetector, SURFACE_OFF_TRACK, SURFACE_ON_TRACK
 from app.core.models import TelemetrySample
 
 
@@ -11,12 +11,12 @@ def sample(**overrides):
         "frame_end": 1_200,
         "player_car_idx": 3,
         "player_incidents": 0,
-        "player_track_surface": 3,
+        "player_track_surface": SURFACE_ON_TRACK,
         "speed_mps": 30.0,
         "yaw_rate": 0.0,
         "lat_accel": 0.0,
         "long_accel": 0.0,
-        "car_track_surfaces": [3, 3, 3, 3],
+        "car_track_surfaces": [SURFACE_ON_TRACK] * 4,
         "car_lap_dist_pct": [0.1, 0.2, 0.3, 0.4],
         "replay_session_num": 1,
         "is_replay_playing": True,
@@ -64,7 +64,8 @@ class IncidentDetectorTests(unittest.TestCase):
             sample(
                 replay_time=20.0,
                 frame=1_200,
-                car_track_surfaces=[3, 0, 3, 3],
+                car_track_surfaces=[SURFACE_ON_TRACK, SURFACE_OFF_TRACK,
+                                    SURFACE_ON_TRACK, SURFACE_ON_TRACK],
             )
         )
 
@@ -79,18 +80,115 @@ class IncidentDetectorTests(unittest.TestCase):
 
         # irsdk.TrkLoc.in_pit_stall (1) is not irsdk.TrkLoc.off_track (0).
         events = detector.feed(
-            sample(replay_time=20.0, frame=1_200, car_track_surfaces=[3, 1, 3, 3])
+            sample(replay_time=20.0, frame=1_200,
+                   car_track_surfaces=[SURFACE_ON_TRACK, 1,
+                                       SURFACE_ON_TRACK, SURFACE_ON_TRACK])
         )
         self.assertEqual([], events)
 
-        # A genuine transition from on_track (3) to off_track (0) still fires.
+        # A genuine transition from on_track to off_track still fires.
         events = detector.feed(
-            sample(replay_time=30.0, frame=1_800, car_track_surfaces=[3, 0, 3, 3])
+            sample(replay_time=30.0, frame=1_800,
+                   car_track_surfaces=[SURFACE_ON_TRACK, SURFACE_OFF_TRACK,
+                                       SURFACE_ON_TRACK, SURFACE_ON_TRACK])
         )
         self.assertEqual(1, len(events))
         self.assertEqual("Off-track", events[0].kind)
         self.assertEqual(1, events[0].car_idx)
         self.assertEqual(1_800, events[0].frame)
+
+    def test_dynamic_candidate_rules(self):
+        cases = [
+            ("Spin", {"yaw_rate": 1.4}, "Medium", "High yaw rate"),
+            ("Possible crash", {"lat_accel": 30.0}, "High", "Acceleration spike"),
+            ("Possible crash", {"long_accel": -30.0}, "High", "Acceleration spike"),
+        ]
+        for kind, overrides, severity, description in cases:
+            with self.subTest(kind=kind, overrides=overrides):
+                detector = IncidentDetector()
+                detector.feed(sample())
+                events = detector.feed(
+                    sample(replay_time=11.0, frame=660, **overrides)
+                )
+
+                self.assertEqual(1, len(events))
+                self.assertEqual(kind, events[0].kind)
+                self.assertEqual(severity, events[0].severity)
+                self.assertEqual("Telemetry heuristic", events[0].source)
+                self.assertEqual(3, events[0].car_idx)
+                self.assertIn(description, events[0].description)
+
+    def test_near_miss_gap_handling(self):
+        cases = [
+            ("close gap", [0.5, 0.5001, 0.6, 0.7], True),
+            ("wrap-around gap", [0.9999, 0.0, 0.6, 0.7], True),
+            ("negative pct ignored", [0.5, -1.0, 0.5002, 0.7], True),
+            ("only negative pcts", [-0.0001, 0.0, 0.6, 0.7], False),
+        ]
+        for label, lap_pct, expected in cases:
+            with self.subTest(case=label):
+                detector = IncidentDetector()
+                detector.feed(sample())
+                events = detector.feed(
+                    sample(replay_time=11.0, frame=660, car_lap_dist_pct=lap_pct)
+                )
+
+                self.assertEqual(1 if expected else 0, len(events))
+                if expected:
+                    self.assertEqual("Near-miss candidate", events[0].kind)
+                    self.assertEqual("Low", events[0].severity)
+                    self.assertIn("very small longitudinal track gap", events[0].description)
+                    self.assertEqual("Telemetry heuristic", events[0].source)
+
+    def test_cooldown_suppresses_repeat_candidates(self):
+        detector = IncidentDetector()
+        detector.feed(sample())
+        detector.feed(sample(replay_time=11.0, frame=660, lat_accel=30.0))
+
+        # Inside the eight-second cooldown the second spike is suppressed.
+        events = detector.feed(sample(replay_time=14.0, frame=840, lat_accel=30.0))
+        self.assertEqual(1, len(events))
+        # Once it expires the same rule can fire again.
+        events = detector.feed(sample(replay_time=20.0, frame=1_200, lat_accel=30.0))
+        self.assertEqual(2, len(events))
+        self.assertEqual([11.0, 20.0], [event.time for event in events])
+
+    def test_offtrack_after_a_shorter_previous_surface_list(self):
+        detector = IncidentDetector()
+        detector.feed(sample(car_track_surfaces=[SURFACE_ON_TRACK]))
+
+        events = detector.feed(
+            sample(replay_time=20.0, frame=1_200,
+                   car_track_surfaces=[SURFACE_ON_TRACK, SURFACE_OFF_TRACK,
+                                       SURFACE_ON_TRACK])
+        )
+
+        self.assertEqual(1, len(events))
+        self.assertEqual("Off-track", events[0].kind)
+        self.assertEqual(1, events[0].car_idx)
+
+    def test_simultaneous_rules_each_emit_a_candidate(self):
+        detector = IncidentDetector()
+        detector.feed(sample())
+        events = detector.feed(
+            sample(
+                replay_time=11.0,
+                frame=660,
+                player_incidents=2,
+                yaw_rate=1.4,
+                lat_accel=30.0,
+                car_track_surfaces=[SURFACE_OFF_TRACK, SURFACE_ON_TRACK,
+                                    SURFACE_ON_TRACK, SURFACE_ON_TRACK],
+                car_lap_dist_pct=[0.5, 0.5001, 0.6, 0.7],
+            )
+        )
+
+        self.assertEqual(
+            ["Player incident count", "Off-track", "Spin", "Possible crash",
+             "Near-miss candidate"],
+            [event.kind for event in events],
+        )
+        self.assertEqual([3, 0, 3, 3, 0], [event.car_idx for event in events])
 
 
 if __name__ == "__main__":
