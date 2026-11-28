@@ -22,6 +22,8 @@ os.environ["APPDATA"] = tempfile.mkdtemp(prefix="ihr-screenshots-")
 os.environ["USERPROFILE"] = r"C:\Users\Demo"
 sys.path.insert(0, str(ROOT))
 
+from PySide6.QtCore import QRect, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from app.core.models import Incident  # noqa: E402
@@ -34,6 +36,27 @@ SAMPLE_EVENTS = [
     (14220, 237.0, "T. Chen", "Off-track", "medium", "Telemetry heuristic", "Surface 4 for 1.3 s"),
     (20760, 346.0, "M. Rivera", "Near-miss candidate", "low", "Telemetry heuristic", "0.4 m gap"),
 ]
+
+
+def with_sample_banner(pixmap: QPixmap) -> QPixmap:
+    """Add a label above a cropped view so it cannot pass as real telemetry."""
+
+    banner = QPixmap(pixmap.width(), pixmap.height() + 36)
+    banner.fill(QColor("#171b22"))
+    painter = QPainter(banner)
+    painter.drawPixmap(0, 36, pixmap)
+    font = QFont()
+    font.setBold(True)
+    font.setPointSize(10)
+    painter.setFont(font)
+    painter.setPen(QColor("#9cc9ff"))
+    painter.drawText(
+        QRect(12, 0, pixmap.width() - 24, 36),
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        "Sample data — not iRacing telemetry",
+    )
+    painter.end()
+    return banner
 
 
 def main() -> None:
@@ -77,7 +100,7 @@ def main() -> None:
 
     for name, pixmap in (
         ("review-window.png", window.grab()),
-        ("event-review.png", window.table.grab()),
+        ("event-review.png", with_sample_banner(window.table.grab())),
     ):
         path = output / name
         if not pixmap.save(str(path), "PNG"):
