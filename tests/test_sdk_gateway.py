@@ -22,13 +22,13 @@ class FakeClock:
         self.now += max(0.0, float(seconds))
 
 
-def fake_replay_state(frame=0, frame_end=600, *, session_num=0):
+def fake_replay_state(frame=0, frame_end=600, *, session_num=0, is_playing=False):
     return ReplayState(
         frame=frame,
         frame_end=frame_end,
         session_time=frame / 60.0,
         session_num=session_num,
-        is_playing=False,
+        is_playing=is_playing,
     )
 
 
@@ -596,6 +596,96 @@ class PreflightWorkerTests(unittest.TestCase):
         self.assertEqual([], checked)
         self.assertEqual([], statuses)
         self.assertTrue(gateway.closed)
+
+
+class SeekWaitHelperTests(unittest.TestCase):
+    class PauseGateway:
+        def __init__(self, playing: bool):
+            self.playing = playing
+            self.pause_calls = 0
+
+        def replay_state(self) -> ReplayState:
+            return fake_replay_state(120, is_playing=self.playing)
+
+        def pause(self) -> None:
+            self.pause_calls += 1
+            self.playing = False
+
+    class FrameGateway:
+        def __init__(self, frames):
+            self.frames = list(frames)
+            self.polls = 0
+
+        def replay_state(self) -> ReplayState:
+            frame = self.frames[min(self.polls, len(self.frames) - 1)]
+            self.polls += 1
+            return fake_replay_state(frame)
+
+    def test_wait_until_paused_returns_immediately_without_pausing(self):
+        gateway = self.PauseGateway(playing=False)
+
+        state = sdk_client.wait_until_paused(gateway, timeout=0.05)
+
+        self.assertIsNotNone(state)
+        self.assertFalse(state.is_playing)
+        self.assertEqual(0, gateway.pause_calls)
+
+    def test_wait_until_paused_pauses_and_verifies_the_state(self):
+        gateway = self.PauseGateway(playing=True)
+
+        state = sdk_client.wait_until_paused(gateway, timeout=0.2)
+
+        self.assertEqual(1, gateway.pause_calls)
+        self.assertIsNotNone(state)
+        self.assertFalse(state.is_playing)
+
+    def test_wait_for_seek_accepts_exact_landing(self):
+        gateway = self.FrameGateway([600])
+
+        state = sdk_client.wait_for_seek(gateway, 600, timeout=0.2)
+
+        self.assertIsNotNone(state)
+        self.assertEqual(600, state.frame)
+
+    def test_wait_for_seek_accepts_stable_nearby_landing_after_settle(self):
+        gateway = self.FrameGateway([620])
+
+        state = sdk_client.wait_for_seek(
+            gateway, 600, timeout=0.3, settle_seconds=0.05
+        )
+
+        self.assertIsNotNone(state)
+        self.assertEqual(620, state.frame)
+        self.assertGreater(gateway.polls, 1)
+
+    def test_wait_for_seek_does_not_accept_a_transient_nearby_frame(self):
+        gateway = self.FrameGateway([620, 600])
+
+        state = sdk_client.wait_for_seek(
+            gateway, 600, timeout=0.4, settle_seconds=0.2
+        )
+
+        self.assertIsNotNone(state)
+        self.assertEqual(600, state.frame)
+
+    def test_wait_for_seek_does_not_accept_a_stable_frame_behind_target(self):
+        gateway = self.FrameGateway([580])
+
+        state = sdk_client.wait_for_seek(
+            gateway, 600, timeout=0.15, settle_seconds=0.05
+        )
+
+        self.assertIsNone(state)
+
+    def test_wait_for_seek_honours_cancellation(self):
+        gateway = self.FrameGateway([600])
+
+        state = sdk_client.wait_for_seek(
+            gateway, 600, timeout=0.2, stop_requested=lambda: True
+        )
+
+        self.assertIsNone(state)
+        self.assertEqual(0, gateway.polls)
 
 
 if __name__ == "__main__":

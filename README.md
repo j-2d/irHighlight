@@ -86,6 +86,8 @@ The **Build Windows exe** GitHub Actions workflow runs the tests and builds the 
 
 The recorder controls replay position, playback, camera selection, and native capture through iRacing's SDK. Avoid changing replay controls while a recording run is active. **Stop safely** pauses playback and ends any active native capture before returning control.
 
+Before each clip the recorder verifies that replay is actually paused, then retries a seek that does not settle, giving every retry a full seek window. A play head that never leaves its previous frame is treated as a dropped seek and retried; a seek still in progress is left to finish instead of being re-sent. If iRacing clamps a seek to a nearby frame after the requested one (for example, at a session boundary), recording continues from that frame and `highlight_manifest.json` records `seek_target_frame`, `seek_actual_frame`, and `seek_inexact`, with matching `camera_seek_*` fields for an inexact camera seek. If a selected clip's play head never settles after the retries, the error message names both the target frame and the last observed replay frame. B-roll uses the same pause/seek checks, but a B-roll failure is logged as a status line and the run continues without intro footage.
+
 ## Output
 
 The app watches iRacing's configured video output folder (normally `%USERPROFILE%\OneDrive\Documents\iRacing\videos` when OneDrive Documents is active, otherwise `%USERPROFILE%\Documents\iRacing\videos`) for files created by native capture. A saved setting that still points at the old non-OneDrive default is migrated automatically when the OneDrive folder exists; if a clip is only found in that fallback folder, the log tells you to update the setting.
