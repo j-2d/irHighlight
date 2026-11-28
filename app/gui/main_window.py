@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -792,6 +793,25 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    @staticmethod
+    def _event_order_key(event: Incident) -> tuple[int, int]:
+        """Replay position used to keep incidents in chronological order.
+
+        Events are expected to be discovered in replay order, but a scan can
+        finish after another one has already added later events (for example,
+        adding the race start after finding telemetry hints). Ordering by
+        session and frame keeps those late arrivals in their true position.
+        Events without a frame (saved by the pre-frame MVP) fall back to a
+        frame derived from session time, matching the recorder's seek logic.
+        An unknown session is treated as session 0 rather than sorted ahead
+        of every known session.
+        """
+
+        session = int(event.session_num or 0)
+        frame = (max(0, int(event.frame)) if event.frame is not None
+                 else max(0, round(event.time * 60)))
+        return session, frame
+
     def _add_event(self, event: Incident) -> None:
         if event.event_id in self._events_by_id:
             return
@@ -800,11 +820,19 @@ class MainWindow(QMainWindow):
                       f"{event.frame if event.frame is not None else 'unknown'}.")
             return
         event.include = event.include and self._enabled_for(event)
-        self.incidents.append(event)
+        keys = [self._event_order_key(existing) for existing in self.incidents]
+        # bisect_right keeps events with the same replay position in the order
+        # they were discovered, so equal keys never reorder earlier rows.
+        row = bisect_right(keys, self._event_order_key(event))
+        self.incidents.insert(row, event)
         self._events_by_id[event.event_id] = event
-        row = self.table.rowCount()
-        self._row_by_event_id[event.event_id] = row
         self.table.insertRow(row)
+        # Inserting a row shifts every later row down by one; rebuilding from
+        # the (now ordered) incident list keeps the lookup in sync with the UI.
+        self._row_by_event_id = {
+            incident.event_id: index
+            for index, incident in enumerate(self.incidents)
+        }
 
         checkbox = QCheckBox()
         checkbox.setChecked(event.include)
