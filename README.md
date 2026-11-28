@@ -55,6 +55,8 @@ python packaging/build_exe.py
 
 Hand out the whole `dist\IRacingHighlightRecorder` folder (including its `_internal\` subfolder) and run `dist\IRacingHighlightRecorder\IRacingHighlightRecorder.exe`. Recipients do not need Python, PySide6, or FFmpeg installed, but they still need iRacing installed and running with the replay loaded, native video capture enabled, and shared-memory telemetry enabled. The folder includes `README.txt`, `THIRD_PARTY_NOTICES.md`, license texts in `licenses\`, and (when FFmpeg is bundled) `FFmpeg-SOURCE-OFFER.txt`.
 
+The **Build Windows exe** GitHub Actions workflow runs the tests and builds the zip on pushes, pull requests, and tags. Tagged `v*` builds attach the zip to the GitHub release; CI builds use `--no-ffmpeg`, so install FFmpeg separately (or put `ffmpeg.exe` beside the exe) to combine clips.
+
 ## Normal workflow
 
 1. Launch iRacing, sign in, and load the replay you want to review. Stay out of the car / in replay-spectator mode.
