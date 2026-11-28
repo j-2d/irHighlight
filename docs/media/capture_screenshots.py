@@ -5,7 +5,8 @@ Run with the project's virtualenv Python:
     .venv/Scripts/python.exe docs/media/capture_screenshots.py
 
 No iRacing session is needed: the event rows are sample data used only to show
-the review and recording workflow.
+the review and recording workflow. The window is briefly shown on the real
+Windows display so the PNGs contain actual font-rendered text.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+# Use the native Windows platform: Qt's offscreen plugin has no font database
+# here and renders text as empty boxes in the saved PNGs.
+os.environ.pop("QT_QPA_PLATFORM", None)
 # Isolate saved settings and folder defaults from the developer's machine.
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="ihr-screenshots-")
 os.environ["USERPROFILE"] = r"C:\Users\Demo"
@@ -69,6 +72,8 @@ def main() -> None:
     MainWindow._start_preflight = lambda self: None
     window = MainWindow()
     window.show()
+    window.raise_()
+    window.activateWindow()
     app.processEvents()
     app.processEvents()  # let the initial layout settle
 
@@ -106,6 +111,8 @@ def main() -> None:
         if not pixmap.save(str(path), "PNG"):
             raise SystemExit(f"Could not write {path}")
         print(f"Wrote {path} ({pixmap.width()}x{pixmap.height()})")
+    window.close()
+    app.processEvents()
 
 
 if __name__ == "__main__":
