@@ -351,8 +351,8 @@ class ReplayJumpWorkerTests(unittest.TestCase):
             def seek_absolute_frame(self, frame):
                 self.calls.append(("seek", frame))
 
-            def set_incident_auto_camera(self, group, camera):
-                self.calls.append(("auto", group, camera))
+            def set_auto_shot_camera(self, group, camera, car_idx=None):
+                self.calls.append(("auto", group, camera, car_idx))
 
             def set_incident_camera(self, group, camera):
                 self.calls.append(("camera", group, camera))
@@ -379,7 +379,7 @@ class ReplayJumpWorkerTests(unittest.TestCase):
         self.assertEqual(60, done[0].frame)
         self.assertTrue(any("Seeking to frame 60" in line for line in statuses))
         self.assertIn(("seek", 60), gateways[0].calls)
-        self.assertIn(("auto", 1, 0), gateways[0].calls)
+        self.assertIn(("auto", 1, 0, None), gateways[0].calls)
         self.assertTrue(gateways[0].closed)
 
     def test_timeout_emits_an_error_not_done(self):
@@ -473,11 +473,11 @@ class ReplayJumpWorkerTests(unittest.TestCase):
             def seek_absolute_frame(self, frame):
                 return None
 
-            def set_incident_auto_camera(self, group, camera):
+            def set_auto_shot_camera(self, group, camera, car_idx=None):
                 raise IRacingConnectionError("auto-shot unsupported")
 
-            def set_incident_camera(self, group, camera):
-                self.calls.append(("camera", group, camera))
+            def set_car_camera(self, car_idx, group, camera):
+                self.calls.append(("car", car_idx, group, camera))
 
         gateways = []
 
@@ -495,7 +495,7 @@ class ReplayJumpWorkerTests(unittest.TestCase):
         worker.run()
 
         self.assertEqual([], errors)
-        self.assertEqual([("camera", 1, 0)], gateways[0].calls)
+        self.assertEqual([("car", None, 1, 0)], gateways[0].calls)
         self.assertTrue(any("auto-shot camera was unavailable" in line.lower()
                             for line in statuses))
 

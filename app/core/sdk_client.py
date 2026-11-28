@@ -461,6 +461,53 @@ class IRacingGateway:
 
         self._command("cam_set_state", self._as_int(state) & 0xFFFF)
 
+    def _car_number_for_idx(self, car_idx: int | None) -> str | int | None:
+        """Resolve a car index to an iRacing car number for cam_switch_num.
+
+        pyirsdk's cam_switch_num expects a car number (string/number), not a
+        CarIdx. Passing CarIdx selects the wrong car or the pace car.
+        """
+
+        if car_idx is None or car_idx < 0:
+            return None
+        try:
+            info = self.value("DriverInfo", None)
+        except Exception:
+            return None
+        drivers = None
+        if isinstance(info, dict):
+            drivers = info.get("Drivers")
+        else:
+            drivers = getattr(info, "Drivers", None)
+        if not isinstance(drivers, (list, tuple)):
+            return None
+        for entry in drivers:
+            if isinstance(entry, dict):
+                raw_idx = entry.get("CarIdx", entry.get("carIdx", -1))
+                raw_num = entry.get("CarNumberRaw", entry.get("CarNumber", None))
+            else:
+                raw_idx = getattr(entry, "CarIdx", getattr(entry, "carIdx", -1))
+                raw_num = getattr(entry, "CarNumberRaw", getattr(entry, "CarNumber", None))
+            if self._as_int(raw_idx, -1) != car_idx:
+                continue
+            if raw_num is None:
+                return None
+            # Keep numeric strings as strings so pyirsdk preserves leading zeros.
+            if isinstance(raw_num, str):
+                raw_num = raw_num.strip()
+                if not raw_num:
+                    return None
+                try:
+                    int(raw_num)
+                except ValueError:
+                    return raw_num
+                return raw_num
+            try:
+                return int(raw_num)
+            except (TypeError, ValueError):
+                return str(raw_num)
+        return None
+
     def set_car_camera(self, car_idx: int | None, group: int = 1, camera: int = 0) -> None:
         """Reselect a car-focused camera, or the plain group/camera when unknown."""
 
@@ -477,13 +524,15 @@ class IRacingGateway:
         """Switch to a normal camera group, optionally focusing a car index."""
 
         if car_idx is not None and car_idx >= 0:
-            self._command(
-                "cam_switch_pos",
-                int(car_idx),
-                max(1, int(group)),
-                max(0, int(camera)),
-            )
-            return
+            car_number = self._car_number_for_idx(car_idx)
+            if car_number is not None:
+                self._command(
+                    "cam_switch_num",
+                    car_number,
+                    max(1, int(group)),
+                    max(0, int(camera)),
+                )
+                return
         self._command("cam_switch_num", 0, max(1, int(group)), max(0, int(camera)))
 
     def set_auto_shot_camera(
@@ -911,8 +960,10 @@ class OfficialIncidentScanner(QThread):
             # before it ever reaches the table.
             pending: list[Incident] = []
             # Measuring from the scan start means a replay with no markers at
-            # all is recognised from the very first 5 s step.
-            last_marker_time = at_start.session_time
+            # all is recognised from the very first 5 s step. Frame delta is used
+            # instead of session time because session time resets at session
+            # boundaries and would make a boundary crossing look like a real marker.
+            last_marker_frame = at_start.frame
             fallback_steps = 0
             stopped_by_fallback = False
             ended_normally = False
@@ -980,13 +1031,13 @@ class OfficialIncidentScanner(QThread):
                 )
                 pending.append(event)
 
-                if abs(
-                    state.session_time - last_marker_time - FALLBACK_STEP_SECONDS
-                ) <= FALLBACK_STEP_TOLERANCE:
+                fallback_step_frames = round(FALLBACK_STEP_SECONDS * 60)
+                fallback_tolerance_frames = max(1, round(FALLBACK_STEP_TOLERANCE * 60))
+                if abs(state.frame - last_marker_frame - fallback_step_frames) <= fallback_tolerance_frames:
                     fallback_steps += 1
                 else:
                     fallback_steps = 0
-                last_marker_time = state.session_time
+                last_marker_frame = state.frame
 
                 if fallback_steps >= FALLBACK_STEP_RUN:
                     # Several identical five-second steps in a row are the
@@ -1088,12 +1139,16 @@ class ReplayJumpWorker(QThread):
                 raise IRacingConnectionError("Timed out while seeking to the selected event.")
             if self.auto_camera:
                 try:
-                    gateway.set_incident_auto_camera(self.camera_group, self.camera_index)
+                    gateway.set_auto_shot_camera(
+                        self.camera_group, self.camera_index, car_idx=self.incident.car_idx
+                    )
                 except IRacingConnectionError as exc:
                     self.status.emit(
                         f"Auto-shot camera was unavailable ({exc}); using the configured incident camera."
                     )
-                    gateway.set_incident_camera(self.camera_group, self.camera_index)
+                    gateway.set_car_camera(self.incident.car_idx, self.camera_group, self.camera_index)
+            else:
+                gateway.set_car_camera(self.incident.car_idx, self.camera_group, self.camera_index)
             self.done.emit(state)
         except Exception as exc:
             self.error.emit(str(exc))

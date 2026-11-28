@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -51,6 +52,40 @@ from app.core.settings import (
 
 HINT_SCAN_PLAYBACK_SPEED = 16
 CAMERA_GROUP_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+class CollapsibleSection(QWidget):
+    """Simple collapsible wrapper so optional sections don't consume height."""
+
+    def __init__(self, title: str, expanded: bool = False, parent=None):
+        super().__init__(parent)
+        self.toggle = QToolButton(self)
+        self.toggle.setText(title)
+        self.toggle.setCheckable(True)
+        self.toggle.setChecked(expanded)
+        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.toggle.toggled.connect(self._on_toggled)
+
+        self.content = QWidget(self)
+        self.content.setVisible(expanded)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self.toggle)
+        layout.addWidget(self.content)
+
+    def _on_toggled(self, expanded: bool) -> None:
+        self.toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.content.setVisible(expanded)
+
+    def setContentLayout(self, layout) -> None:
+        self.content.setLayout(layout)
 
 
 def _fetch_driver_names(log=None) -> dict[int, str]:
@@ -168,6 +203,9 @@ class MainWindow(QMainWindow):
         self.camera_group_combo.editTextChanged.connect(self._on_incident_group_edited)
         self.camera_index = QSpinBox()
         self.camera_index.setRange(0, 99)
+        self.camera_index.setToolTip(
+            "Camera number within the selected iRacing camera group (0 = first camera in that group)."
+        )
         self._camera_groups: list[dict[str, object]] = []
         self._camera_group_name = ""
         self._set_camera_group_options(self.camera_group_combo, 1)
@@ -178,7 +216,7 @@ class MainWindow(QMainWindow):
         settings_grid.addWidget(self.auto_camera, 0, 3)
         settings_grid.addWidget(QLabel("Incident camera:"), 0, 4)
         settings_grid.addWidget(self.camera_group_combo, 0, 5, 1, 2)
-        settings_grid.addWidget(QLabel("Camera idx:"), 0, 7)
+        settings_grid.addWidget(QLabel("Cam #:"), 0, 7)
         settings_grid.addWidget(self.camera_index, 0, 8)
         settings_grid.addWidget(QLabel("Output:"), 1, 0)
         settings_grid.addWidget(self.output, 1, 1, 1, 7)
@@ -188,7 +226,7 @@ class MainWindow(QMainWindow):
         settings_grid.addWidget(video_btn, 2, 8)
         layout.addWidget(settings_box)
 
-        race_box = QGroupBox("Race start clip")
+        race_box = QGroupBox()
         race_grid = QGridLayout(race_box)
         self.race_start_enabled = QCheckBox("Enable race start synthetic event")
         self.race_start_auto_detect = QCheckBox("Auto-detect race start")
@@ -199,6 +237,9 @@ class MainWindow(QMainWindow):
         self.race_start_camera_combo.currentIndexChanged.connect(self._sync_race_start_camera_fields)
         self.race_start_camera_index = QSpinBox()
         self.race_start_camera_index.setRange(0, 99)
+        self.race_start_camera_index.setToolTip(
+            "Camera number within the selected far camera group (0 = first camera in that group)."
+        )
         self._set_camera_group_options(self.race_start_camera_combo, 1)
         self.mark_race_start_btn = QPushButton("Mark race start")
         self.mark_race_start_btn.clicked.connect(self._mark_race_start)
@@ -216,7 +257,7 @@ class MainWindow(QMainWindow):
         race_grid.addWidget(self.race_start_auto_detect, 0, 2, 1, 2)
         race_grid.addWidget(QLabel("Far camera:"), 1, 0)
         race_grid.addWidget(self.race_start_camera_combo, 1, 1, 1, 2)
-        race_grid.addWidget(QLabel("Camera idx:"), 1, 3)
+        race_grid.addWidget(QLabel("Cam #:"), 1, 3)
         race_grid.addWidget(self.race_start_camera_index, 1, 4)
         race_grid.addWidget(self.mark_race_start_btn, 2, 0)
         race_grid.addWidget(self.mark_race_corner_btn, 2, 1)
@@ -224,9 +265,11 @@ class MainWindow(QMainWindow):
         race_grid.addWidget(self.race_start_scan_btn, 2, 3)
         race_grid.addWidget(self.refresh_cameras_btn, 2, 4)
         race_grid.addWidget(self.race_start_status, 3, 0, 1, 5)
-        layout.addWidget(race_box)
+        self.race_start_section = CollapsibleSection("Race start clip", expanded=False)
+        self.race_start_section.setContentLayout(race_grid)
+        layout.addWidget(self.race_start_section)
 
-        overlay_box = QGroupBox("Overlay (titles, intro and leaderboard)")
+        overlay_box = QGroupBox()
         overlay_grid = QGridLayout(overlay_box)
         self.overlay_enabled = QCheckBox("Enable rendered overlays")
         self.event_name = QLineEdit()
@@ -276,7 +319,9 @@ class MainWindow(QMainWindow):
             "the pass adds the configured B-roll length (plus file flush time) to the run."
         )
         self.broll_camera_group.setToolTip("Camera group used for the B-roll pass (leader camera).")
-        self.broll_camera_index.setToolTip("Camera number within the B-roll camera group.")
+        self.broll_camera_index.setToolTip(
+            "Camera number within the B-roll camera group (0 = first camera in that group)."
+        )
         self.broll_time_offset.setToolTip(
             "Shifts the intro event/title cues inside the rendered intro (clamped to its length)."
         )
@@ -294,7 +339,7 @@ class MainWindow(QMainWindow):
         overlay_grid.addWidget(self.broll_enabled, 3, 0, 1, 3)
         overlay_grid.addWidget(QLabel("B-roll camera group:"), 4, 0)
         overlay_grid.addWidget(self.broll_camera_group, 4, 1)
-        overlay_grid.addWidget(QLabel("Camera:"), 4, 2)
+        overlay_grid.addWidget(QLabel("Cam #:"), 4, 2)
         overlay_grid.addWidget(self.broll_camera_index, 4, 3)
         overlay_grid.addWidget(QLabel("B-roll start frame:"), 5, 0)
         overlay_grid.addWidget(self.broll_start_frame, 5, 1)
@@ -316,7 +361,11 @@ class MainWindow(QMainWindow):
         overlay_grid.addWidget(self.overlay_width, 12, 1)
         overlay_grid.addWidget(self.overlay_height, 12, 2)
         overlay_grid.addWidget(self.overlay_fps, 12, 3)
-        layout.addWidget(overlay_box)
+        self.overlay_section = CollapsibleSection(
+            "Overlay (titles, intro and leaderboard)", expanded=False
+        )
+        self.overlay_section.setContentLayout(overlay_grid)
+        layout.addWidget(self.overlay_section)
 
         filters_box = QGroupBox("Event sources and filters")
         filters_layout = QHBoxLayout(filters_box)
@@ -354,6 +403,8 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        self.table.setMinimumHeight(220)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         # Only the Drivers cell (column 3) carries ItemIsEditable; every other
         # cell clears that flag so double-clicking elsewhere cannot edit it.
         self.table.setEditTriggers(
@@ -366,7 +417,7 @@ class MainWindow(QMainWindow):
         for column in (0, 1, 2, 3, 4, 5, 7):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.table, 1)
+        layout.addWidget(self.table, 2)
 
         actions = QHBoxLayout()
         self.jump_btn = QPushButton("Jump to selected event")
@@ -390,7 +441,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.progress)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMaximumHeight(135)
+        self.log.setMinimumHeight(90)
+        self.log.setMaximumHeight(150)
         layout.addWidget(self.log)
 
         self.setStyleSheet(
@@ -402,6 +454,9 @@ class MainWindow(QMainWindow):
             QLabel#detectedTrack { color:#9aa4b2; }
             QGroupBox { border:1px solid #394352; border-radius:8px; margin-top:8px;
                         padding:10px; font-weight:600; }
+            QToolButton { border:1px solid #394352; border-radius:6px; padding:6px 10px;
+                          font-weight:600; background:#202733; }
+            QToolButton:checked { background:#243041; }
             QLineEdit,QDoubleSpinBox,QSpinBox,QTableWidget,QTextEdit {
                 background:#202733; border:1px solid #3b4656; border-radius:5px; padding:6px;
             }
