@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 settings.json
 output/
+/build/
+/dist/
+/*.zip
+/dist/*.zip

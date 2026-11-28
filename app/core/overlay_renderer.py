@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .ffmpeg import find_ffmpeg
 from .models import ClipOverlay, Incident, RenderPlan, StandingSnapshot
 
 RunFFmpeg = Callable[[list[str], float], subprocess.CompletedProcess | None]
@@ -352,7 +353,7 @@ class OverlayRenderer:
     def preflight(self, clip: Path | None = None) -> VideoGeometry | None:
         """Check FFmpeg/libass and resolve the output geometry."""
 
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             self._log("FFmpeg was not found; preserving the native clips and manifest.")
             return None

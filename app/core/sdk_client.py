@@ -8,6 +8,7 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from .ffmpeg import find_ffmpeg
 from .models import Incident, ReplayState, TelemetrySample
 from .settings import default_video_dir, legacy_video_dir, same_path
 
@@ -586,7 +587,7 @@ class PreflightWorker(QThread):
                 "video_dir": self.video_dir,
                 "video_dir_exists": bool(video_path and video_path.is_dir()),
                 "free_bytes": free_bytes,
-                "ffmpeg_available": bool(shutil.which("ffmpeg")),
+                "ffmpeg_available": bool(find_ffmpeg()),
                 "vidcap_enabled": _optional_bool(gateway, "vidcap_enabled", True),
                 "vidcap_active": _optional_bool(gateway, "vidcap_active", False),
                 "camera_groups": camera_groups,
