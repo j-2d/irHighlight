@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from .ffmpeg import find_ffmpeg
 from .models import Incident
 from .sdk_client import IRacingConnectionError, IRacingGateway, wait_for_frame
 from .settings import default_video_dir, legacy_video_dir, same_path
@@ -572,7 +573,7 @@ class NativeRecorder(QThread):
             self._finalize_combined_output(destination)
             return destination
 
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             self.status.emit("FFmpeg was not found; preserving individual native clips.")
             return None
