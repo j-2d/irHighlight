@@ -13,6 +13,18 @@ Windows desktop app for finding incident moments in an iRacing replay and record
 - Optionally records a short B-roll pass and renders an animated intro plus per-clip lower-thirds and leaderboard.
 - Copies native clips to the selected output folder, writes `highlight_manifest.json`, and combines clips with FFmpeg when available.
 
+## Demo
+
+The event table lists official replay markers and optional telemetry candidates; select the rows to record. Screenshots use illustrative replay data and can be regenerated with `docs/media/capture_screenshots.py`.
+
+![iRacing Highlight Recorder review window](docs/media/review-window.png)
+
+Each row shows the replay frame, time, driver, event type, severity, evidence, and recording status.
+
+![Event review table](docs/media/event-review.png)
+
+Pull requests use the same kind of visual proof: see `.github/pull_request_template.md` for the **Demo** section and `gh pr create --attach` for adding a screenshot.
+
 ## Important limitations
 
 - `.rpy` is a proprietary replay format. The app **does not decode it directly**. iRacing must load the replay before the app can find or record events.
