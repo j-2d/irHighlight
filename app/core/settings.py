@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def _documents_dir() -> Path:
+    profile = Path(os.environ.get("USERPROFILE", Path.home()))
+    onedrive_documents = profile / "OneDrive" / "Documents"
+    return onedrive_documents if onedrive_documents.is_dir() else profile / "Documents"
+
+
+def default_video_dir() -> Path:
+    return _documents_dir() / "iRacing" / "videos"
+
+
+def legacy_video_dir() -> Path:
+    """The old non-OneDrive default, kept only to migrate saved settings."""
+
+    return Path(os.environ.get("USERPROFILE", Path.home())) / "Documents" / "iRacing" / "videos"
+
+
+def default_output_dir() -> Path:
+    return Path(os.environ.get("USERPROFILE", Path.home())) / "OneDrive" / "Videos" / "iRacing Highlights"
+
+
+def legacy_output_dir() -> Path:
+    """The old non-OneDrive output default, kept only to migrate saved settings."""
+
+    return Path(os.environ.get("USERPROFILE", Path.home())) / "Videos" / "iRacing Highlights"
+
+
+def same_path(first: Path | str, second: Path | str) -> bool:
+    """Compare paths case-insensitively on Windows without requiring existence."""
+
+    try:
+        return Path(first).expanduser().resolve() == Path(second).expanduser().resolve()
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(
+            os.path.abspath(str(second))
+        )
+
+
+def migrate_legacy_video_dir(value: str) -> str:
+    """Move a saved pre-OneDrive default to the current Documents folder.
+
+    Existing settings files keep the path they were saved with, so the
+    OneDrive-aware default alone does not help anyone who already ran an older
+    build. Only the exact old default is migrated; a custom folder is left
+    alone. The OneDrive Documents parent is the signal (same as the default),
+    not the iRacing/videos child, which may not exist on a fresh install.
+    """
+
+    current = default_video_dir()
+    legacy = legacy_video_dir()
+    if (
+        same_path(value, legacy)
+        and not same_path(current, legacy)
+        and _documents_dir().is_dir()
+    ):
+        return str(current)
+    return value
+
+
+def migrate_legacy_output_dir(value: str) -> str:
+    """Move a saved pre-OneDrive output default to the current OneDrive Videos."""
+
+    current = default_output_dir()
+    legacy = legacy_output_dir()
+    if same_path(value, legacy) and not same_path(current, legacy):
+        # OneDrive Videos is the common case; only migrate when the parent
+        # exists or when we can safely target the OneDrive profile path.
+        if current.parent.is_dir() or (Path(os.environ.get("USERPROFILE", Path.home())) / "OneDrive").is_dir():
+            return str(current)
+    return value
+
+
+@dataclass
+class AppSettings:
+    """User-editable settings persisted outside the application install folder."""
+
+    pre_roll: float = 12.0
+    post_roll: float = 8.0
+    output_dir: str = field(default_factory=lambda: str(default_output_dir()))
+    video_dir: str = field(default_factory=lambda: str(default_video_dir()))
+    auto_camera: bool = True
+    camera_group: int = 1
+    camera_index: int = 0
+    race_start_enabled: bool = True
+    race_start_auto_detect: bool = True
+    race_start_camera_group: int = 1
+    race_start_camera_index: int = 0
+    race_start_corner_mode: str = "heuristic"
+    race_start_handoff: str = "incident_auto_shot"
+    race_start_search_seconds: float = 90.0
+
+    filters: dict[str, bool] = field(default_factory=lambda: {
+        "race_start": True,
+        "replay_marker": True,
+        "player_incident": True,
+        "spin": True,
+        "crash": True,
+        "offtrack": True,
+        "near_miss": False,
+    })
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "AppSettings":
+        defaults = cls()
+        def number(name: str, default: float, minimum: float, maximum: float, integer: bool = False):
+            try:
+                parsed = int(value[name]) if integer else float(value[name])
+                return max(minimum, min(maximum, parsed))
+            except (KeyError, TypeError, ValueError):
+                return default
+
+        def text(name: str, default: str) -> str:
+            candidate = value.get(name, default)
+            return candidate if isinstance(candidate, str) else default
+
+        def boolean(name: str, default: bool) -> bool:
+            candidate = value.get(name, default)
+            return candidate if isinstance(candidate, bool) else default
+
+        corner_mode = text("race_start_corner_mode", defaults.race_start_corner_mode)
+        if corner_mode not in {"heuristic", "manual_frame", "manual_lap_pct", "seconds_after_start"}:
+            corner_mode = defaults.race_start_corner_mode
+        handoff = text("race_start_handoff", defaults.race_start_handoff)
+        if handoff not in {"incident_auto_shot", "none"}:
+            handoff = defaults.race_start_handoff
+
+        known = {
+            "pre_roll": number("pre_roll", defaults.pre_roll, 0.0, 60.0),
+            "post_roll": number("post_roll", defaults.post_roll, 0.0, 90.0),
+            "output_dir": text("output_dir", defaults.output_dir),
+            "video_dir": text("video_dir", defaults.video_dir),
+            "auto_camera": boolean("auto_camera", defaults.auto_camera),
+            "camera_group": number("camera_group", defaults.camera_group, 1, 99, integer=True),
+            "camera_index": number("camera_index", defaults.camera_index, 0, 99, integer=True),
+            "race_start_enabled": boolean("race_start_enabled", defaults.race_start_enabled),
+            "race_start_auto_detect": boolean("race_start_auto_detect", defaults.race_start_auto_detect),
+            "race_start_camera_group": number(
+                "race_start_camera_group", defaults.race_start_camera_group, 1, 99, integer=True
+            ),
+            "race_start_camera_index": number(
+                "race_start_camera_index", defaults.race_start_camera_index, 0, 99, integer=True
+            ),
+            "race_start_corner_mode": corner_mode,
+            "race_start_handoff": handoff,
+            "race_start_search_seconds": number(
+                "race_start_search_seconds", defaults.race_start_search_seconds, 10.0, 300.0
+            ),
+        }
+        filters = defaults.filters.copy()
+        if isinstance(value.get("filters"), dict):
+            for key, raw in value["filters"].items():
+                if str(key) in defaults.filters:
+                    filters[str(key)] = bool(raw)
+        return cls(**known, filters=filters)
+
+
+class SettingsStore:
+    """Atomic JSON persistence in the current user's application data folder."""
+
+    def __init__(self, path: Path | None = None):
+        if path is None:
+            app_data = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+            path = app_data / "iRacing Highlight Recorder" / "settings.json"
+        self.path = Path(path)
+
+    def load(self) -> AppSettings:
+        if not self.path.exists():
+            return AppSettings()
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            settings = AppSettings.from_dict(raw if isinstance(raw, dict) else {})
+            settings.video_dir = migrate_legacy_video_dir(settings.video_dir)
+            settings.output_dir = migrate_legacy_output_dir(settings.output_dir)
+            return settings
+        except (OSError, ValueError, TypeError):
+            # A corrupt preferences file must never stop the application from
+            # opening. The next successful save replaces it.
+            return AppSettings()
+
+    def save(self, settings: AppSettings) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(settings.to_dict(), indent=2), encoding="utf-8")
+        temporary.replace(self.path)

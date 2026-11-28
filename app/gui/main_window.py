@@ -1,0 +1,815 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QBrush, QDesktopServices
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.core.detector import IncidentDetector
+from app.core.models import Incident
+from app.core.recorder import NativeRecorder
+from app.core.sdk_client import (
+    IRacingGateway,
+    OfficialIncidentScanner,
+    PreflightWorker,
+    ReplayJumpWorker,
+    TelemetryHintScanner,
+)
+from app.core.settings import AppSettings, SettingsStore, default_output_dir, default_video_dir
+
+HINT_SCAN_PLAYBACK_SPEED = 16
+
+
+def _fetch_driver_names(log=None) -> dict[int, str]:
+    """Best-effort driver lookup for telemetry hints; never fail the scan."""
+
+    gateway = None
+    try:
+        gateway = IRacingGateway()
+        gateway.connect()
+        return gateway.driver_names()
+    except Exception as exc:
+        if log is not None:
+            try:
+                log(f"Driver names unavailable for telemetry hints: {exc}")
+            except Exception:
+                pass
+        return {}
+    finally:
+        if gateway is not None:
+            try:
+                gateway.close()
+            except Exception:
+                pass
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("iRacing Highlight Recorder")
+        self.resize(1240, 860)
+
+        self.settings_store = SettingsStore()
+        self.detector = IncidentDetector()
+        self.incidents: list[Incident] = []
+        self._events_by_id: dict[str, Incident] = {}
+        self._row_by_event_id: dict[str, int] = {}
+        self._activity: str | None = None
+        self._record_failed = False
+        self._official_scan_failed = False
+        self._hint_scan_failed = False
+
+        self.preflight_worker: PreflightWorker | None = None
+        self.scanner: OfficialIncidentScanner | None = None
+        self.hint_scanner: TelemetryHintScanner | None = None
+        self.jump_worker: ReplayJumpWorker | None = None
+        self.recorder: NativeRecorder | None = None
+
+        self._build_ui()
+        self._apply_settings(self.settings_store.load())
+        self._update_controls()
+        QTimer.singleShot(0, self._start_preflight)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setSpacing(10)
+
+        title = QLabel("iRacing Highlight Recorder")
+        title.setObjectName("title")
+        subtitle = QLabel(
+            "Official replay incident markers • optional telemetry hints • native iRacing video capture"
+        )
+        subtitle.setObjectName("subtitle")
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+
+        replay_box = QGroupBox("iRacing session")
+        replay_grid = QGridLayout(replay_box)
+        replay_note = QLabel(
+            "Open iRacing and load the replay before using this tool. "
+            "The recorder connects to the live iRacing session; it does not open replay files."
+        )
+        replay_note.setWordWrap(True)
+        self.preflight_btn = QPushButton("Check iRacing")
+        self.preflight_btn.clicked.connect(self._start_preflight)
+        self.scan_btn = QPushButton("Find official incidents")
+        self.scan_btn.clicked.connect(self._start_official_scan)
+        replay_grid.addWidget(replay_note, 0, 0, 1, 4)
+        replay_grid.addWidget(self.preflight_btn, 1, 0)
+        replay_grid.addWidget(self.scan_btn, 1, 1)
+        self.connection_status = QLabel("Not checked")
+        self.connection_status.setObjectName("connectionStatus")
+        replay_grid.addWidget(self.connection_status, 1, 2, 1, 2)
+        layout.addWidget(replay_box)
+
+        settings_box = QGroupBox("Highlight settings")
+        settings_grid = QGridLayout(settings_box)
+        self.pre = QDoubleSpinBox()
+        self.pre.setRange(0, 60)
+        self.pre.setDecimals(1)
+        self.pre.setSuffix(" sec before")
+        self.post = QDoubleSpinBox()
+        self.post.setRange(0, 90)
+        self.post.setDecimals(1)
+        self.post.setSuffix(" sec after")
+        self.output = QLineEdit(str(default_output_dir()))
+        output_btn = QPushButton("Output folder…")
+        output_btn.clicked.connect(self._browse_output)
+        self.video_dir = QLineEdit(str(default_video_dir()))
+        video_btn = QPushButton("Native video folder…")
+        video_btn.clicked.connect(self._browse_video_dir)
+        self.auto_camera = QCheckBox("Use incident auto-shot camera")
+        self.camera_group = QSpinBox()
+        self.camera_group.setRange(1, 99)
+        self.camera_index = QSpinBox()
+        self.camera_index.setRange(0, 99)
+
+        settings_grid.addWidget(QLabel("Clip timing:"), 0, 0)
+        settings_grid.addWidget(self.pre, 0, 1)
+        settings_grid.addWidget(self.post, 0, 2)
+        settings_grid.addWidget(self.auto_camera, 0, 3)
+        settings_grid.addWidget(QLabel("Camera group:"), 0, 4)
+        settings_grid.addWidget(self.camera_group, 0, 5)
+        settings_grid.addWidget(QLabel("Camera:"), 0, 6)
+        settings_grid.addWidget(self.camera_index, 0, 7)
+        settings_grid.addWidget(QLabel("Output:"), 1, 0)
+        settings_grid.addWidget(self.output, 1, 1, 1, 6)
+        settings_grid.addWidget(output_btn, 1, 7)
+        settings_grid.addWidget(QLabel("iRacing video folder:"), 2, 0)
+        settings_grid.addWidget(self.video_dir, 2, 1, 1, 6)
+        settings_grid.addWidget(video_btn, 2, 7)
+        layout.addWidget(settings_box)
+
+        filters_box = QGroupBox("Event sources and filters")
+        filters_layout = QHBoxLayout(filters_box)
+        self.chk_marker = QCheckBox("Replay markers")
+        self.chk_player_incident = QCheckBox("Player count changes")
+        self.chk_spin = QCheckBox("Spins")
+        self.chk_crash = QCheckBox("Crash candidates")
+        self.chk_offtrack = QCheckBox("Off-tracks")
+        self.chk_nearmiss = QCheckBox("Near misses")
+        self.filter_checkboxes = {
+            "replay_marker": self.chk_marker,
+            "player_incident": self.chk_player_incident,
+            "spin": self.chk_spin,
+            "crash": self.chk_crash,
+            "offtrack": self.chk_offtrack,
+            "near_miss": self.chk_nearmiss,
+        }
+        for key, checkbox in self.filter_checkboxes.items():
+            checkbox.toggled.connect(
+                lambda checked, source_key=key: self._set_source_included(source_key, checked)
+            )
+            filters_layout.addWidget(checkbox)
+        filters_layout.addStretch()
+        self.hints_btn = QPushButton("Find optional telemetry hints")
+        self.hints_btn.clicked.connect(self._start_hint_scan)
+        filters_layout.addWidget(self.hints_btn)
+        layout.addWidget(filters_box)
+
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(
+            ["Include", "Frame", "Replay time", "Driver", "Type", "Severity", "Evidence", "Status"]
+        )
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._update_controls)
+        header = self.table.horizontalHeader()
+        for column in (0, 1, 2, 3, 4, 5, 7):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+
+        actions = QHBoxLayout()
+        self.jump_btn = QPushButton("Jump to selected event")
+        self.jump_btn.clicked.connect(self._jump_to_selected)
+        self.record_btn = QPushButton("Record selected native highlights")
+        self.record_btn.clicked.connect(self._start_recording)
+        self.stop_btn = QPushButton("Stop safely")
+        self.stop_btn.clicked.connect(self._stop_all)
+        self.save_btn = QPushButton("Save settings")
+        self.save_btn.clicked.connect(self._save_settings)
+        actions.addWidget(self.jump_btn)
+        actions.addWidget(self.record_btn)
+        actions.addWidget(self.stop_btn)
+        actions.addStretch()
+        actions.addWidget(self.save_btn)
+        layout.addLayout(actions)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(135)
+        layout.addWidget(self.log)
+
+        self.setStyleSheet(
+            """
+            QMainWindow,QWidget { background:#171b22; color:#e7eaf0; }
+            QLabel#title { font-size:24px; font-weight:700; }
+            QLabel#subtitle { color:#9aa4b2; }
+            QLabel#connectionStatus { color:#9cc9ff; font-weight:600; }
+            QGroupBox { border:1px solid #394352; border-radius:8px; margin-top:8px;
+                        padding:10px; font-weight:600; }
+            QLineEdit,QDoubleSpinBox,QSpinBox,QTableWidget,QTextEdit {
+                background:#202733; border:1px solid #3b4656; border-radius:5px; padding:6px;
+            }
+            QPushButton { background:#315f9d; border:0; border-radius:6px; padding:8px 12px;
+                          font-weight:600; }
+            QPushButton:disabled { background:#424b58; color:#aab2bd; }
+            QHeaderView::section { background:#2a3442; padding:7px; border:0; }
+            QTableWidget { gridline-color:#394352; }
+            QTableWidget::item { padding:5px; }
+            """
+        )
+
+    def _apply_settings(self, settings: AppSettings) -> None:
+        self.pre.setValue(settings.pre_roll)
+        self.post.setValue(settings.post_roll)
+        self.output.setText(settings.output_dir)
+        self.video_dir.setText(settings.video_dir)
+        self.auto_camera.setChecked(settings.auto_camera)
+        self.camera_group.setValue(settings.camera_group)
+        self.camera_index.setValue(settings.camera_index)
+        filters = settings.filters
+        self.chk_marker.setChecked(filters.get("replay_marker", True))
+        self.chk_player_incident.setChecked(filters.get("player_incident", True))
+        self.chk_spin.setChecked(filters.get("spin", True))
+        self.chk_crash.setChecked(filters.get("crash", True))
+        self.chk_offtrack.setChecked(filters.get("offtrack", True))
+        self.chk_nearmiss.setChecked(filters.get("near_miss", False))
+
+    def _settings_from_ui(self) -> AppSettings:
+        return AppSettings(
+            pre_roll=self.pre.value(),
+            post_roll=self.post.value(),
+            output_dir=self.output.text().strip() or str(default_output_dir()),
+            video_dir=self.video_dir.text().strip() or str(default_video_dir()),
+            auto_camera=self.auto_camera.isChecked(),
+            camera_group=self.camera_group.value(),
+            camera_index=self.camera_index.value(),
+            filters={
+                "replay_marker": self.chk_marker.isChecked(),
+                "player_incident": self.chk_player_incident.isChecked(),
+                "spin": self.chk_spin.isChecked(),
+                "crash": self.chk_crash.isChecked(),
+                "offtrack": self.chk_offtrack.isChecked(),
+                "near_miss": self.chk_nearmiss.isChecked(),
+            },
+        )
+
+    def _save_settings(self, announce: bool = True) -> None:
+        try:
+            self.settings_store.save(self._settings_from_ui())
+            if announce:
+                self._log(f"Settings saved to {self.settings_store.path}")
+        except OSError as exc:
+            self._show_error(f"Could not save settings: {exc}")
+
+    def _log(self, message: str) -> None:
+        self.log.append(message)
+
+    def _show_error(self, message: str) -> None:
+        self._log("ERROR: " + message)
+        QMessageBox.warning(self, "iRacing Highlight Recorder", message)
+
+    def _browse_output(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Choose output folder", self.output.text())
+        if path:
+            self.output.setText(path)
+
+    def _browse_video_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose iRacing native video folder", self.video_dir.text()
+        )
+        if path:
+            self.video_dir.setText(path)
+
+
+
+    def _start_preflight(self) -> None:
+        if self._activity:
+            return
+        self._begin_activity("preflight")
+        self.connection_status.setText("Checking iRacing…")
+        self.preflight_worker = PreflightWorker(self.video_dir.text().strip())
+        self.preflight_worker.status.connect(self._log)
+        self.preflight_worker.checked.connect(self._preflight_checked)
+        self.preflight_worker.error.connect(self._preflight_error)
+        self.preflight_worker.finished.connect(lambda: self._finish_activity("preflight"))
+        self.preflight_worker.start()
+
+    def _preflight_checked(self, report: object) -> None:
+        details = report if isinstance(report, dict) else {}
+        if details.get("vidcap_enabled") is False:
+            self.connection_status.setText("iRacing connected • native capture disabled")
+        elif details.get("replay_loaded"):
+            self.connection_status.setText("iRacing connected • replay loaded")
+        else:
+            self.connection_status.setText("iRacing connected • load a replay")
+        video = details.get("video_dir")
+        if video:
+            self._log(f"Native video folder: {video}")
+        if details.get("vidcap_active"):
+            self._log("iRacing is already recording a native video clip.")
+
+    def _preflight_error(self, message: str) -> None:
+        self.connection_status.setText("iRacing unavailable")
+        self._show_error(message)
+
+    def _clear_events(self) -> None:
+        self.detector = IncidentDetector()
+        self.incidents.clear()
+        self._events_by_id.clear()
+        self._row_by_event_id.clear()
+        self.table.setRowCount(0)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+
+    def _start_official_scan(self) -> None:
+        if self._activity:
+            return
+        self._save_settings(announce=False)
+        self._clear_events()
+        self._official_scan_failed = False
+        self._begin_activity("official")
+        self.connection_status.setText("Finding replay markers…")
+        self.progress.setRange(0, 0)
+        self._log(
+            "Finding official replay incident markers. iRacing must have this replay loaded and be out of the car."
+        )
+        self.scanner = OfficialIncidentScanner()
+        self.scanner.status.connect(self._log)
+        self.scanner.incident_found.connect(self._add_event)
+        self.scanner.progress.connect(self._official_progress)
+        self.scanner.error.connect(self._official_scan_error)
+        self.scanner.scan_complete.connect(self._official_scan_complete)
+        self.scanner.start()
+
+    def _official_progress(self, count: int, _limit: int) -> None:
+        self._log(f"Found {count} replay incident marker(s)…")
+
+    def _official_scan_error(self, message: str) -> None:
+        self._official_scan_failed = True
+        self.connection_status.setText("Official scan failed")
+        self._show_error(message)
+
+    def _official_scan_complete(self, result: object) -> None:
+        failed = self._official_scan_failed
+        cancelled = False
+        events: object = result
+        if isinstance(result, tuple) and len(result) == 2:
+            events, cancelled = result[0], bool(result[1])
+
+        if isinstance(events, list) and not failed:
+            for event in events:
+                if isinstance(event, Incident):
+                    self._add_event(event)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        if cancelled and not failed:
+            self.connection_status.setText("Scan cancelled")
+            self._log(
+                f"Official scan cancelled. Kept {len(self.incidents)} event(s) found before stopping."
+            )
+        elif not failed:
+            self.connection_status.setText("Replay markers ready")
+            self._log(
+                f"Official scan complete. Found {len(self.incidents)} event(s); "
+                "review selections before recording."
+            )
+        self._finish_activity("official")
+
+    def _start_hint_scan(self) -> None:
+        if self._activity:
+            return
+        self._save_settings(announce=False)
+        self.detector = IncidentDetector(driver_names=_fetch_driver_names(getattr(self, "_log", None)))
+        self._hint_scan_failed = False
+        self._begin_activity("hints")
+        self.progress.setRange(0, 0)
+        self.connection_status.setText("Scanning telemetry hints…")
+        self._log(
+            "Scanning the replay from the start for optional telemetry candidates. "
+            "This can take approximately the replay duration."
+        )
+        self.hint_scanner = TelemetryHintScanner(playback_speed=HINT_SCAN_PLAYBACK_SPEED)
+        self.hint_scanner.status.connect(self._log)
+        self.hint_scanner.sample_ready.connect(self._on_telemetry_sample)
+        self.hint_scanner.error.connect(self._hint_scan_error)
+        self.hint_scanner.finished_scan.connect(self._hint_scan_finished)
+        self.hint_scanner.start()
+
+    def _on_telemetry_sample(self, sample: object) -> None:
+        old_count = len(self.detector.events)
+        self.detector.feed(sample)  # type: ignore[arg-type]
+        for event in self.detector.events[old_count:]:
+            self._add_event(event)
+        try:
+            total = sample.frame + sample.frame_end  # type: ignore[attr-defined]
+            if total > 0:
+                self.progress.setRange(0, 100)
+                self.progress.setValue(max(0, min(100, round(100 * sample.frame / total))))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _hint_scan_error(self, message: str) -> None:
+        self._hint_scan_failed = True
+        self.connection_status.setText("Hint scan failed")
+        self._show_error(message)
+
+    def _hint_scan_finished(self) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        if not self._hint_scan_failed:
+            self.connection_status.setText("Event review ready")
+            self._log(
+                "Telemetry hint scan complete. Candidates are not confirmed incidents; "
+                "review them before recording."
+            )
+        self._finish_activity("hints")
+
+    def _filter_key(self, event: Incident) -> str:
+        if event.source == "iRacing replay marker":
+            return "replay_marker"
+        if event.kind == "Player incident count":
+            return "player_incident"
+        if event.kind == "Spin":
+            return "spin"
+        if event.kind == "Possible crash":
+            return "crash"
+        if event.kind == "Off-track":
+            return "offtrack"
+        if event.kind == "Near-miss candidate":
+            return "near_miss"
+        return "replay_marker"
+
+    def _enabled_for(self, event: Incident) -> bool:
+        key = self._filter_key(event)
+        return self.filter_checkboxes[key].isChecked()
+
+    def _set_source_included(self, key: str, checked: bool) -> None:
+        """Apply a source toggle only to events from that source.
+
+        Leaving other rows alone keeps manual per-event choices intact, and
+        re-enabling a source restores the events it had excluded.
+        """
+
+        for event in self.incidents:
+            if self._filter_key(event) != key:
+                continue
+            if event.include != bool(checked):
+                event.include = bool(checked)
+                self._set_event_checkbox(event, bool(checked))
+
+    def _set_event_checkbox(self, event: Incident, checked: bool) -> None:
+        row = self._row_by_event_id.get(event.event_id)
+        if row is None:
+            return
+        checkbox = self.table.cellWidget(row, 0)
+        if isinstance(checkbox, QCheckBox):
+            checkbox.blockSignals(True)
+            checkbox.setChecked(checked)
+            checkbox.blockSignals(False)
+
+    @staticmethod
+    def _evidence_text(event: Incident) -> str:
+        """Marker descriptions only repeat the marker/frame, so show no evidence."""
+
+        if event.source == "iRacing replay marker":
+            return "—"
+        return event.description
+
+    def _is_duplicate_event(self, event: Incident) -> bool:
+        """Collapse repeat telemetry hints onto an event already in the list.
+
+        Official replay markers are authoritative: every marker is kept, even
+        when two markers are close in time/frame and share a car. A hint is
+        only collapsed when both events have a known, matching car index; an
+        unknown car index is never assumed to be the same car.
+        """
+
+        if event.source == "iRacing replay marker":
+            return False
+
+        for existing in self.incidents:
+            if (
+                existing.session_num is not None
+                and event.session_num is not None
+                and existing.session_num != event.session_num
+            ):
+                continue
+            frame_match = (
+                event.frame is not None
+                and existing.frame is not None
+                and abs(event.frame - existing.frame) <= 60
+            )
+            time_match = abs(event.time - existing.time) <= 2.0
+            if not (frame_match or time_match):
+                continue
+            # Covers hints repeating another hint and hints repeating an
+            # official marker; both car indexes must be known and agree.
+            if (
+                existing.car_idx is not None
+                and event.car_idx is not None
+                and existing.car_idx == event.car_idx
+            ):
+                return True
+        return False
+
+    def _add_event(self, event: Incident) -> None:
+        if event.event_id in self._events_by_id:
+            return
+        if self._is_duplicate_event(event):
+            self._log("Skipped duplicate event near replay frame "
+                      f"{event.frame if event.frame is not None else 'unknown'}.")
+            return
+        event.include = event.include and self._enabled_for(event)
+        self.incidents.append(event)
+        self._events_by_id[event.event_id] = event
+        row = self.table.rowCount()
+        self._row_by_event_id[event.event_id] = row
+        self.table.insertRow(row)
+
+        checkbox = QCheckBox()
+        checkbox.setChecked(event.include)
+        checkbox.stateChanged.connect(
+            lambda state, current=event: setattr(current, "include", bool(state))
+        )
+        self.table.setCellWidget(row, 0, checkbox)
+
+        frame_item = QTableWidgetItem(f"{event.frame:,}" if event.frame is not None else "Approx.")
+        frame_item.setData(Qt.ItemDataRole.UserRole, event.event_id)
+        self.table.setItem(row, 1, frame_item)
+        replay_time = (
+            f"S{event.session_num} • {event.time:,.2f}s"
+            if event.session_num is not None
+            else f"{event.time:,.2f}s"
+        )
+        self.table.setItem(row, 2, QTableWidgetItem(replay_time))
+        self.table.setItem(row, 3, QTableWidgetItem(event.driver_name or "Unknown"))
+        self.table.setItem(row, 4, QTableWidgetItem(event.kind))
+        sev_item = QTableWidgetItem(event.severity)
+        sev_color = self._severity_color(event.severity)
+        if sev_color is not None:
+            sev_item.setForeground(QBrush(sev_color))
+        self.table.setItem(row, 5, sev_item)
+        self.table.setItem(row, 6, QTableWidgetItem(self._evidence_text(event)))
+        status_item = QTableWidgetItem(event.recording_status)
+        status_color = self._status_color(event.recording_status)
+        if status_color is not None:
+            status_item.setForeground(QBrush(status_color))
+        self.table.setItem(row, 7, status_item)
+        self._update_controls()
+
+    @staticmethod
+    def _severity_color(severity: str) -> QColor | None:
+        value = (severity or "").strip().lower()
+        if value in {"official", "high"}:
+            return QColor("#e06c75")
+        if value in {"medium"}:
+            return QColor("#e5c07b")
+        if value in {"low"}:
+            return QColor("#61afef")
+        return None
+
+    @staticmethod
+    def _status_color(status: str) -> QColor | None:
+        value = (status or "").strip().lower()
+        if value == "recorded":
+            return QColor("#98c379")
+        if value.startswith("recorded ("):
+            return QColor("#e5c07b")
+        if value in {"failed", "cancelled"}:
+            return QColor("#e06c75")
+        if value in {"no native file detected"}:
+            return QColor("#e5c07b")
+        if value in {"recording", "seeking", "pending"}:
+            return QColor("#61afef")
+        return None
+
+    def _refresh_event_row(self, event: Incident) -> None:
+        row = self._row_by_event_id.get(event.event_id)
+        if row is None:
+            return
+        item = self.table.item(row, 7)
+        if item:
+            item.setText(event.recording_status)
+            color = self._status_color(event.recording_status)
+            if color is not None:
+                item.setForeground(QBrush(color))
+            else:
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        self._set_event_checkbox(event, event.include)
+
+    def _selected_event(self) -> Incident | None:
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 1)
+        if item is None:
+            return None
+        event_id = item.data(Qt.ItemDataRole.UserRole)
+        return self._events_by_id.get(str(event_id))
+
+    def _jump_to_selected(self) -> None:
+        if self._activity:
+            return
+        event = self._selected_event()
+        if event is None:
+            self._show_error("Select an event first.")
+            return
+        self._begin_activity("jump")
+        self.connection_status.setText("Seeking selected event…")
+        self.jump_worker = ReplayJumpWorker(
+            event,
+            auto_camera=self.auto_camera.isChecked(),
+            camera_group=self.camera_group.value(),
+            camera_index=self.camera_index.value(),
+        )
+        self.jump_worker.status.connect(self._log)
+        self.jump_worker.done.connect(self._jump_done)
+        self.jump_worker.error.connect(self._jump_error)
+        self.jump_worker.finished.connect(self._jump_finished)
+        self.jump_worker.start()
+
+    def _jump_done(self, _state: object) -> None:
+        self.connection_status.setText("Selected event loaded in iRacing")
+        self._log("Selected event is ready in iRacing.")
+        self._finish_activity("jump")
+
+    def _jump_error(self, message: str) -> None:
+        self.connection_status.setText("Could not seek event")
+        self._show_error(message)
+        self._finish_activity("jump")
+
+    def _jump_finished(self) -> None:
+        # A cancelled jump emits only status, so release the busy state here.
+        # done/error have already finished it on their paths; the guard avoids
+        # doing that work twice.
+        if self._activity == "jump":
+            self._finish_activity("jump")
+
+    def _start_recording(self) -> None:
+        if self._activity:
+            return
+        selected = [event for event in self.incidents if event.include]
+        if not selected:
+            self._show_error("Select at least one event to record.")
+            return
+        self._save_settings(announce=False)
+        self._record_failed = False
+        self._begin_activity("record")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.connection_status.setText("Recording native highlights…")
+        self._log(
+            "Native recording started. Keep the simulator running, out of the car, and avoid changing replay controls."
+        )
+        self.recorder = NativeRecorder(
+            selected,
+            self.pre.value(),
+            self.post.value(),
+            self.output.text().strip(),
+            video_dir=self.video_dir.text().strip(),
+            auto_camera=self.auto_camera.isChecked(),
+            camera_group=self.camera_group.value(),
+            camera_index=self.camera_index.value(),
+        )
+        self.recorder.status.connect(self._log)
+        self.recorder.progress.connect(self._record_progress)
+        self.recorder.event_done.connect(self._record_event_done)
+        self.recorder.error.connect(self._record_error)
+        self.recorder.done.connect(self._record_done)
+        self.recorder.cancelled.connect(self._record_cancelled)
+        self.recorder.finished.connect(self._record_thread_finished)
+        self.recorder.start()
+
+    def _record_progress(self, current: int, total: int) -> None:
+        self.progress.setValue(round(100 * current / max(1, total)))
+
+    def _record_event_done(self, event: object) -> None:
+        if isinstance(event, Incident):
+            self._refresh_event_row(event)
+
+    def _record_error(self, message: str) -> None:
+        self._record_failed = True
+        self.connection_status.setText("Recording failed")
+        self._show_error(message)
+
+    def _open_path(self, path: str) -> None:
+        if not path:
+            return
+        target = Path(path).expanduser()
+        if not target.exists():
+            target = target.parent
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _record_done(self, path: str) -> None:
+        self.connection_status.setText("Recording complete")
+        self.progress.setValue(100)
+        self._log("Recording finished. Output: " + path)
+        self._finish_activity("record")
+        self._open_path(path)
+        QMessageBox.information(self, "Recording finished", f"Output saved to:\n{path}")
+
+    def _record_cancelled(self, path: str) -> None:
+        self.connection_status.setText("Recording cancelled")
+        self._log("Recording cancelled. Preserved output: " + path)
+        self._finish_activity("record")
+        self._open_path(path)
+        target = Path(path)
+        if target.is_file():
+            message = f"Highlight video saved to:\n{path}"
+        else:
+            message = f"Completed clips were preserved in:\n{path}"
+        QMessageBox.information(self, "Recording cancelled", message)
+
+    def _record_thread_finished(self) -> None:
+        if self._activity == "record":
+            self._finish_activity("record")
+
+    def _begin_activity(self, activity: str) -> None:
+        self._activity = activity
+        self._update_controls()
+
+    def _finish_activity(self, activity: str) -> None:
+        if self._activity != activity:
+            return
+        self._activity = None
+        self._update_controls()
+
+    def _update_controls(self) -> None:
+        busy = self._activity is not None
+        has_events = bool(self.incidents)
+        self.preflight_btn.setEnabled(not busy)
+        self.scan_btn.setEnabled(not busy)
+        self.hints_btn.setEnabled(not busy)
+        self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
+        self.record_btn.setEnabled(not busy and has_events)
+        self.stop_btn.setEnabled(busy)
+        self.save_btn.setEnabled(not busy)
+
+    def _stop_all(self) -> None:
+        if self.scanner and self.scanner.isRunning():
+            self.scanner.stop()
+        if self.hint_scanner and self.hint_scanner.isRunning():
+            self.hint_scanner.stop()
+        if self.jump_worker and self.jump_worker.isRunning():
+            self.jump_worker.stop()
+        if self.recorder and self.recorder.isRunning():
+            self.recorder.stop()
+        self._log("Stop requested. The active operation will finish safely.")
+        self.stop_btn.setEnabled(False)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API spelling
+        self._stop_all()
+        workers = (
+            self.preflight_worker,
+            self.scanner,
+            self.hint_scanner,
+            self.jump_worker,
+            self.recorder,
+        )
+        active = [worker for worker in workers if worker and worker.isRunning()]
+        for worker in active:
+            worker.wait(2500)
+        if any(worker.isRunning() for worker in active):
+            QMessageBox.warning(
+                self,
+                "Operation still stopping",
+                "The active iRacing operation is still stopping safely. Wait a moment and close again.",
+            )
+            event.ignore()
+            return
+        self._save_settings(announce=False)
+        event.accept()

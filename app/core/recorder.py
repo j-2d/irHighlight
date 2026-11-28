@@ -1,0 +1,628 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QThread, Signal
+
+from .models import Incident
+from .sdk_client import IRacingConnectionError, IRacingGateway, wait_for_frame
+from .settings import default_video_dir, legacy_video_dir, same_path
+
+
+# iRacing writes WMV by default; include the other common container types so
+# a configured third-party encoder or renamed clip is still detected.
+VIDEO_EXTENSIONS = {".wmv", ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".mpeg", ".mpg"}
+
+
+class NativeVideoWatcher:
+    """Detect a completed video written by iRacing's own video recorder."""
+
+    def __init__(self, directory: Path):
+        self.directory = Path(directory)
+
+    def snapshot(self) -> dict[Path, tuple[int, int]]:
+        entries: dict[Path, tuple[int, int]] = {}
+        if not self.directory.exists():
+            return entries
+        for path in self.directory.iterdir():
+            if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+                continue
+            try:
+                stat = path.stat()
+                entries[path] = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                continue
+        return entries
+
+    def wait_for_new_file(
+        self,
+        before: dict[Path, tuple[int, int]],
+        *,
+        timeout: float = 90.0,
+        stable_for: float = 1.5,
+        stop_requested=None,
+        capture_started_at: float | None = None,
+        cancel_grace: float = 10.0,
+    ) -> Path | None:
+        """Return the newest post-capture file once its signature is stable."""
+
+        deadline = time.monotonic() + max(1.0, timeout)
+        min_mtime_ns = (
+            int(capture_started_at * 1_000_000_000)
+            if capture_started_at is not None else None
+        )
+        candidate: Path | None = None
+        candidate_signature: tuple[int, int] | None = None
+        unchanged_since: float | None = None
+        cancellation_started: float | None = None
+
+        while time.monotonic() < deadline:
+            if stop_requested and stop_requested():
+                if cancellation_started is None:
+                    cancellation_started = time.monotonic()
+                elif time.monotonic() - cancellation_started >= max(0.0, cancel_grace):
+                    # Preserve the final flush even if it is still growing.
+                    return candidate
+            current = self.snapshot()
+            changed = [
+                (path, signature)
+                for path, signature in current.items()
+                if (path not in before or before[path] != signature)
+                and (min_mtime_ns is None or signature[0] >= min_mtime_ns)
+            ]
+            if changed:
+                changed.sort(key=lambda item: item[1][0], reverse=True)
+                newest, signature = changed[0]
+                if newest != candidate or signature != candidate_signature:
+                    candidate = newest
+                    candidate_signature = signature
+                    unchanged_since = time.monotonic()
+                elif unchanged_since is not None and time.monotonic() - unchanged_since >= stable_for:
+                    return candidate
+            # Do not abandon the final file just because the user cancelled:
+            # iRacing may still be flushing the capture after EndVideoCapture.
+            time.sleep(0.20)
+        if candidate is not None and cancellation_started is not None:
+            return candidate
+        if (
+            candidate is not None
+            and unchanged_since is not None
+            and time.monotonic() - unchanged_since >= stable_for
+        ):
+            return candidate
+        return None
+
+
+class NativeRecorder(QThread):
+    """Record reviewed replay events with iRacing's native video capture API."""
+
+    status = Signal(str)
+    progress = Signal(int, int)
+    event_done = Signal(object)
+    error = Signal(str)
+    done = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(
+        self,
+        incidents: list[Incident],
+        pre_roll: float,
+        post_roll: float,
+        output_dir: str,
+        parent=None,
+        *,
+        video_dir: str | None = None,
+        auto_camera: bool = True,
+        camera_group: int = 1,
+        camera_index: int = 0,
+        settle_seconds: float = 0.45,
+        gateway_factory=IRacingGateway,
+    ):
+        super().__init__(parent)
+        self.incidents = incidents
+        self.pre_roll = max(0.0, float(pre_roll))
+        self.post_roll = max(0.0, float(post_roll))
+        self.output_dir = Path(output_dir).expanduser()
+        self.video_dir = Path(video_dir or default_video_dir()).expanduser()
+        self.fallback_video_dir = self._fallback_video_dir(self.video_dir)
+        self.auto_camera = auto_camera
+        self.camera_group = max(1, int(camera_group))
+        self.camera_index = max(0, int(camera_index))
+        self.settle_seconds = max(0.0, float(settle_seconds))
+        self.gateway_factory = gateway_factory
+        self._stop = False
+        self._capture_active = False
+        self.was_cancelled = False
+        self._clips: list[Path] = []
+        self._run_timestamp = time.strftime("%Y%m%d_%H%M%S")
+
+    @staticmethod
+    def _fallback_video_dir(configured: Path) -> Path | None:
+        """Recover a clip when a saved setting still uses the old default.
+
+        iRacing writes to the Windows Documents folder, which is commonly
+        redirected into OneDrive. A settings file created before that default
+        was fixed keeps the old non-OneDrive path, so watch the current default
+        as a fallback instead of declaring a successful capture missing.
+        """
+
+        current = Path(default_video_dir()).expanduser()
+        legacy = Path(legacy_video_dir()).expanduser()
+        # The OneDrive Documents folder is the signal: iRacing will write clips
+        # there even before the videos child exists on a fresh install.
+        if (
+            same_path(configured, legacy)
+            and not same_path(current, configured)
+            and current.parent.is_dir()
+        ):
+            return current
+        return None
+
+    def stop(self) -> None:
+        self._stop = True
+
+    @staticmethod
+    def _event_frame(incident: Incident) -> int:
+        if incident.frame is not None:
+            return max(0, int(incident.frame))
+        # Compatibility for events saved by the pre-frame MVP. The UI labels
+        # these as approximate because session time can reset between sessions.
+        return max(0, round(incident.time * 60))
+
+    @staticmethod
+    def _safe_component(value: str) -> str:
+        allowed = "".join(character if character.isalnum() or character in "-_" else "_" for character in value)
+        return allowed.strip("_")[:48] or "event"
+
+    @staticmethod
+    def _available_path(desired: Path) -> Path:
+        if not desired.exists():
+            return desired
+        index = 1
+        while True:
+            candidate = desired.with_name(f"{desired.stem}_{index}{desired.suffix}")
+            if not candidate.exists():
+                return candidate
+            index += 1
+
+    def _wait_for_end_frame(self, gateway: IRacingGateway, end_frame: int,
+                            start_frame: int) -> bool:
+        expected_duration = max(1.0, (end_frame - start_frame) / 60.0)
+        deadline = time.monotonic() + expected_duration + 25.0
+        last_frame: int | None = None
+        last_change = time.monotonic()
+        zero_end_polls = 0
+        while time.monotonic() < deadline:
+            if self._stop:
+                return False
+            state = gateway.replay_state()
+            if state.frame >= end_frame:
+                return True
+            # A single zero can be a transient SDK reading; require two
+            # consecutive polls before treating it as the end of the tape.
+            if state.frame_end == 0 and state.frame > start_frame:
+                zero_end_polls += 1
+                if zero_end_polls >= 2:
+                    return True
+            else:
+                zero_end_polls = 0
+            if state.frame != last_frame:
+                last_frame = state.frame
+                last_change = time.monotonic()
+            elif time.monotonic() - last_change > 12.0:
+                raise IRacingConnectionError("Replay stopped advancing while a clip was recording.")
+            time.sleep(0.05)
+        raise IRacingConnectionError("Timed out waiting for the replay clip to reach its end frame.")
+
+    def _copy_clip(self, source: Path, index: int, incident: Incident) -> Path:
+        stem = self._safe_component(incident.kind.lower())
+        destination = self._available_path(
+            self.output_dir / f"clip_{index:03d}_{stem}{source.suffix.lower()}"
+        )
+        shutil.copy2(source, destination)
+        return destination
+
+    def _apply_camera(self, gateway: IRacingGateway, index: int, total: int) -> None:
+        self.status.emit(f"Clip {index}/{total}: applying iRacing incident auto-shot camera…")
+        try:
+            gateway.set_incident_auto_camera(self.camera_group, self.camera_index)
+        except IRacingConnectionError as auto_error:
+            # Some iRacing/SDK combinations can switch an incident camera but
+            # do not accept the auto-shot state flag. Preserve the configured
+            # camera group and angle instead of abandoning the whole run.
+            self.status.emit(
+                f"Clip {index}/{total}: auto-shot unavailable ({auto_error}); "
+                "using the configured incident camera."
+            )
+            gateway.set_incident_camera(self.camera_group, self.camera_index)
+
+    def _record_one(
+        self,
+        gateway: IRacingGateway,
+        watchers: list[tuple[NativeVideoWatcher, Path]],
+        incident: Incident,
+        index: int,
+        total: int,
+    ) -> Path | None:
+        # Older gateways/test doubles do not expose these booleans; only fail
+        # fast when a real gateway explicitly reports capture as disabled.
+        enabled = getattr(gateway, "vidcap_enabled", None)
+        if callable(enabled) and not bool(enabled()):
+            raise IRacingConnectionError(
+                "Native video capture is disabled in iRacing. Enable video capture in "
+                "iRacing's video settings and verify the configured video folder "
+                f"({self.video_dir}) before recording."
+            )
+        event_frame = self._event_frame(incident)
+        pre_frames = round(self.pre_roll * 60)
+        post_frames = round(self.post_roll * 60)
+        start_frame = max(0, event_frame - pre_frames)
+        end_frame = event_frame + post_frames
+        if incident.frame is None:
+            self.status.emit(
+                f"Clip {index}/{total}: using an approximate frame for a legacy event."
+            )
+        self.status.emit(
+            f"Clip {index}/{total}: seeking frame {start_frame:,} "
+            f"(incident at {event_frame:,})…"
+        )
+        gateway.pause()
+        # iRacing's special "at incident" camera target is most reliable when
+        # selected while the replay head is actually on that marker. Select it
+        # there, then rewind to the requested pre-roll without changing focus.
+        if self.auto_camera and start_frame != event_frame:
+            gateway.seek_absolute_frame(event_frame)
+            at_event = wait_for_frame(
+                gateway, event_frame, timeout=12.0, stop_requested=lambda: self._stop
+            )
+            if at_event is None and self._stop:
+                return None
+            if at_event is None:
+                raise IRacingConnectionError(f"Timed out while selecting the camera for clip {index}.")
+            self._apply_camera(gateway, index, total)
+
+        gateway.seek_absolute_frame(start_frame)
+        reached_start = wait_for_frame(
+            gateway, start_frame, timeout=12.0, stop_requested=lambda: self._stop
+        )
+        if reached_start is None and self._stop:
+            return None
+        if reached_start is None:
+            raise IRacingConnectionError(f"Timed out while seeking clip {index}.")
+        if self._stop:
+            return None
+
+        if self.auto_camera and start_frame == event_frame:
+            self._apply_camera(gateway, index, total)
+        if self.settle_seconds:
+            time.sleep(self.settle_seconds)
+
+        before = [watcher.snapshot() for watcher, _directory in watchers]
+        extensions = ", ".join(sorted(VIDEO_EXTENSIONS))
+        folders = " and ".join(str(directory) for _watcher, directory in watchers)
+        self.status.emit(
+            f"Clip {index}/{total}: watching {folders} for new video files ({extensions})."
+        )
+        self.status.emit(f"Clip {index}/{total}: starting native iRacing video capture…")
+        capture_started_at = time.time()
+        gateway.start_video_capture()
+        self._capture_active = True
+        reached_end = False
+        try:
+            active_check = getattr(gateway, "vidcap_active", None)
+            if callable(active_check):
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not bool(active_check()):
+                    time.sleep(0.05)
+                if not bool(active_check()):
+                    # The try/finally below stops the capture before this
+                    # reaches the caller, avoiding a long wait for a file that
+                    # iRacing never started writing.
+                    raise IRacingConnectionError(
+                        "iRacing did not start native video capture. Enable video capture "
+                        "in iRacing's video settings and verify the configured video folder "
+                        f"({self.video_dir})."
+                    )
+            if self.settle_seconds:
+                time.sleep(self.settle_seconds)
+            gateway.play()
+            reached_end = self._wait_for_end_frame(gateway, end_frame, start_frame)
+        finally:
+            # Explicit stop is important: toggle commands can accidentally
+            # start a second capture after a partial failure.
+            try:
+                gateway.pause()
+            finally:
+                if self._capture_active:
+                    gateway.end_video_capture()
+                    self._capture_active = False
+
+        if not reached_end:
+            self.status.emit(f"Clip {index}/{total}: recording stopped early.")
+
+        self.status.emit(f"Clip {index}/{total}: waiting for iRacing to finish the video file…")
+        source: Path | None = None
+        source_dir: Path | None = None
+        for position, (watcher, directory) in enumerate(watchers):
+            # The configured folder gets the full flush allowance. A fallback
+            # folder only needs to catch a file that has already been written.
+            timeout = max(45.0, self.post_roll + 60.0) if position == 0 else 10.0
+            candidate = watcher.wait_for_new_file(
+                before[position],
+                timeout=timeout,
+                stop_requested=lambda: self._stop,
+                capture_started_at=capture_started_at,
+            )
+            if candidate is not None and candidate.exists():
+                source = candidate
+                source_dir = directory
+                break
+        if source is None or source_dir is None:
+            incident.recording_status = "No native file detected"
+            self.status.emit(
+                "No new native video file was detected. Check iRacing's video capture settings "
+                f"and folders: {folders} (watching {extensions})."
+            )
+            return None
+        if not same_path(source_dir, self.video_dir):
+            self.status.emit(
+                f"Clip {index}/{total}: native file was found in the fallback folder "
+                f"{source_dir}. The configured Native video folder ({self.video_dir}) did not "
+                "receive it; update that setting before the next run."
+            )
+
+        destination = self._copy_clip(source, index, incident)
+        incident.output_path = str(destination)
+        incident.recording_status = "Recorded" if reached_end else "Recorded (partial)"
+        return destination
+
+    def _write_manifest(self, final_output: Path | None = None) -> Path:
+        manifest = {
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "cancelled": self.was_cancelled,
+            "pre_roll_seconds": self.pre_roll,
+            "post_roll_seconds": self.post_roll,
+            "native_video_dir": str(self.video_dir),
+            "fallback_video_dir": str(self.fallback_video_dir) if self.fallback_video_dir else None,
+            "clips": [str(path) for path in self._clips],
+            "combined_output": str(final_output) if final_output else None,
+            "events": [incident.to_dict() for incident in self.incidents],
+        }
+        destination = self._available_path(self.output_dir / "highlight_manifest.json")
+        destination.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return destination
+
+    def _run_ffmpeg(
+        self, command: list[str], timeout: float, *, interruptible: bool = True
+    ) -> subprocess.CompletedProcess | None:
+        """Run FFmpeg without blocking the worker thread.
+
+        Final highlight combining should complete even when the user pressed
+        Stop safely, so completed clips still become a single highlight video.
+        Pass interruptible=False for final combine operations that should finish.
+        """
+
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while True:
+            if interruptible and self._stop:
+                process.terminate()
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                return None
+            try:
+                stdout, stderr = process.communicate(timeout=0.2)
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    process.communicate()
+                    return None
+
+    def _cleanup_clips(self) -> None:
+        for clip in list(self._clips):
+            try:
+                clip.unlink(missing_ok=True)
+            except OSError as exc:
+                self.status.emit(f"Could not delete clip {clip.name}: {exc}")
+
+    def _finalize_combined_output(self, final_output: Path) -> None:
+        clip_paths = {str(path.resolve()) for path in self._clips}
+        for incident in self.incidents:
+            output_path = incident.output_path
+            if not output_path:
+                continue
+            try:
+                resolved = str(Path(output_path).resolve())
+            except OSError:
+                resolved = str(output_path)
+            if resolved in clip_paths:
+                incident.output_path = str(final_output)
+        self._cleanup_clips()
+
+    def _combine_clips(self, *, force: bool = False) -> Path | None:
+        if not self._clips or (self._stop and not force):
+            return None
+        timestamp = getattr(self, "_run_timestamp", None) or time.strftime("%Y%m%d_%H%M%S")
+        if len(self._clips) == 1:
+            destination = self._available_path(
+                self.output_dir / f"highlights_{timestamp}{self._clips[0].suffix.lower()}"
+            )
+            if destination.resolve() != self._clips[0].resolve():
+                shutil.copy2(self._clips[0], destination)
+            self._finalize_combined_output(destination)
+            return destination
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.status.emit("FFmpeg was not found; preserving individual native clips.")
+            return None
+
+        listing = self._available_path(self.output_dir / "ffmpeg_concat.txt")
+        lines = []
+        for clip in self._clips:
+            # ffmpeg concat accepts forward slashes on Windows. Escape its
+            # single-quoted path syntax rather than shell-quoting a command.
+            normalized = str(clip.resolve()).replace("\\", "/").replace("'", r"'\''")
+            lines.append(f"file '{normalized}'")
+        listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        combined = self._available_path(self.output_dir / f"highlights_{timestamp}.mp4")
+        copy_command = [
+            ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(listing),
+            "-c", "copy", str(combined),
+        ]
+        result = self._run_ffmpeg(copy_command, 900, interruptible=False)
+        if self._stop and result is None:
+            try:
+                combined.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        if result is not None and result.returncode == 0 and combined.exists():
+            self._finalize_combined_output(combined)
+            return combined
+
+        self.status.emit("Stream-copy concatenation failed; retrying FFmpeg with re-encoding…")
+        try:
+            combined.unlink(missing_ok=True)
+        except OSError:
+            pass
+        reencode_command = [
+            ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(listing),
+            "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", str(combined),
+        ]
+        result = self._run_ffmpeg(reencode_command, 1800, interruptible=False)
+        if self._stop and result is None:
+            try:
+                combined.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        if result is not None and result.returncode == 0 and combined.exists():
+            self._finalize_combined_output(combined)
+            return combined
+        stderr = result.stderr[-600:] if result is not None and result.stderr else ""
+        self.status.emit(
+            "FFmpeg could not combine the clips; individual native clips were preserved. " + stderr
+        )
+        try:
+            combined.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+    def run(self) -> None:
+        gateway: IRacingGateway | None = None
+        final_output: Path | None = None
+        failed = False
+        original_state = None
+        try:
+            selected = [incident for incident in self.incidents if incident.include]
+            if not selected:
+                raise RuntimeError("No incidents are selected.")
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            self.video_dir.mkdir(parents=True, exist_ok=True)
+            watchers = [(NativeVideoWatcher(self.video_dir), self.video_dir)]
+            if self.fallback_video_dir:
+                watchers.append(
+                    (NativeVideoWatcher(self.fallback_video_dir), self.fallback_video_dir)
+                )
+
+            gateway = self.gateway_factory()
+            gateway.connect()
+            original_state = gateway.replay_state()
+            if not original_state.has_replay:
+                raise IRacingConnectionError(
+                    "No replay is loaded. Launch the replay in iRacing and remain out of the car."
+                )
+
+            for index, incident in enumerate(selected, 1):
+                if self._stop:
+                    self.was_cancelled = True
+                    break
+                try:
+                    clip = self._record_one(gateway, watchers, incident, index, len(selected))
+                except Exception:
+                    incident.recording_status = "Failed"
+                    self.event_done.emit(incident)
+                    raise
+                if clip:
+                    self._clips.append(clip)
+                self.event_done.emit(incident)
+                self.progress.emit(index, len(selected))
+
+            if self._stop:
+                self.was_cancelled = True
+                if self._clips:
+                    self.status.emit(
+                        "Recording stopped safely. Combining completed native clips into a highlight video…"
+                    )
+                    final_output = self._combine_clips(force=True)
+                    if final_output:
+                        self.status.emit(f"Highlight output created: {final_output}")
+                    else:
+                        self.status.emit(
+                            f"Recording cancelled. Individual clips were preserved in: {self.output_dir}"
+                        )
+                else:
+                    self.status.emit("Recording cancelled. No native clips were completed.")
+            else:
+                final_output = self._combine_clips()
+                if self._stop:
+                    self.was_cancelled = True
+                    if self._clips and not final_output:
+                        self.status.emit(
+                            "Recording stopped safely. Combining completed native clips into a highlight video…"
+                        )
+                        final_output = self._combine_clips(force=True)
+                    if final_output:
+                        self.status.emit(f"Highlight output created: {final_output}")
+                    elif self._clips:
+                        self.status.emit(
+                            f"Recording cancelled. Individual clips were preserved in: {self.output_dir}"
+                        )
+                elif final_output:
+                    self.status.emit(f"Highlight output created: {final_output}")
+                elif self._clips:
+                    self.status.emit(f"Individual clips created in: {self.output_dir}")
+        except Exception as exc:
+            failed = True
+            self.error.emit(str(exc))
+        finally:
+            if gateway:
+                try:
+                    gateway.pause()
+                    if self._capture_active:
+                        gateway.end_video_capture()
+                        self._capture_active = False
+                    if original_state is not None:
+                        gateway.seek_absolute_frame(original_state.frame)
+                        wait_for_frame(gateway, original_state.frame, timeout=3.0)
+                        if original_state.is_playing and not self._stop:
+                            gateway.play()
+                except Exception:
+                    pass
+                gateway.close()
+            try:
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                self._write_manifest(final_output)
+            except Exception as exc:
+                self.status.emit(f"Could not write highlight manifest: {exc}")
+
+            if self.was_cancelled:
+                self.cancelled.emit(str(final_output or self.output_dir))
+            elif not self._stop and not failed:
+                self.done.emit(str(final_output or self.output_dir))
