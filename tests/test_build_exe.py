@@ -42,7 +42,7 @@ class BuildExeHelperTests(unittest.TestCase):
                                  )):
                 target = self.build_exe.scoop_ffmpeg_target()
 
-            self.assertEqual(expected.resolve(), target)
+            self.assertEqual(expected.resolve(), target.resolve())
 
     def test_resolve_ffmpeg_accepts_explicit_real_path(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -19,7 +19,7 @@ class FindFFmpegTests(unittest.TestCase):
                     patch.object(sys, "executable", str(root / "IRacingHighlightRecorder.exe")), \
                     patch.object(sys, "_MEIPASS", str(root / "_internal"), create=True), \
                     patch.object(shutil, "which", side_effect=AssertionError("PATH must not be used")):
-                self.assertEqual(str(bundled), find_ffmpeg())
+                self.assertEqual(bundled.resolve(), Path(find_ffmpeg()).resolve())
 
     def test_frozen_uses_ffmpeg_from_bundle_dir(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -33,7 +33,7 @@ class FindFFmpegTests(unittest.TestCase):
                     patch.object(sys, "executable", str(root / "IRacingHighlightRecorder.exe")), \
                     patch.object(sys, "_MEIPASS", str(bundle_dir), create=True), \
                     patch.object(shutil, "which", side_effect=AssertionError("PATH must not be used")):
-                self.assertEqual(str(bundled), find_ffmpeg())
+                self.assertEqual(bundled.resolve(), Path(find_ffmpeg()).resolve())
 
     def test_frozen_without_bundled_ffmpeg_falls_back_to_path(self):
         with tempfile.TemporaryDirectory() as temporary:
