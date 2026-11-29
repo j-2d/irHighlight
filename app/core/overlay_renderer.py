@@ -530,7 +530,9 @@ class OverlayRenderer:
                 pass
             return None
 
-        target = self.output_dir / "highlights.mp4"
+        # Never overwrite an existing Final video. A successful retry gets its
+        # own Final video path while earlier outputs remain intact.
+        target = self._output_path("highlights", ".mp4")
 
         def preserved_path() -> Path:
             # The manifest still points at the raw combine while finalization
@@ -545,29 +547,9 @@ class OverlayRenderer:
             except OSError:
                 pass
 
-        # A pre-existing highlights.mp4 belongs to an earlier run. Copy (not
-        # move) it aside so no later failure can lose either video.
-        if target.exists() and (raw_output is None or target.resolve() != raw_output.resolve()):
-            previous = self._output_path("highlights_raw", target.suffix)
-            try:
-                shutil.copy2(target, previous)
-                self._log(f"Preserved the previous Final video as {previous.name}.")
-            except OSError as exc:
-                self._log(f"Could not preserve the previous Final video: {exc}")
-                self._log(f"Preserved the original Combined video at {preserved_path()}.")
-                cleanup_temporary()
-                return None
-        # Remove the old target and put the rendered video in place before
-        # touching the raw combine. If either step fails, the raw combine is
-        # still at the path recorded in the manifest.
-        try:
-            if target.exists():
-                target.unlink()
-        except OSError as exc:
-            self._log(f"Could not replace the previous Final video: {exc}")
-            self._log(f"Preserved the original Combined video at {preserved_path()}.")
-            cleanup_temporary()
-            return None
+        # Put the rendered video in place before touching the raw combine. If
+        # the move fails, the raw combine is still at the path recorded in the
+        # manifest and no existing Final video was touched.
         try:
             temporary.replace(target)
         except OSError as exc:
@@ -575,7 +557,7 @@ class OverlayRenderer:
             self._log(f"Preserved the original Combined video at {preserved_path()}.")
             cleanup_temporary()
             return None
-        # Only now that highlights.mp4 is complete, rename the timestamped raw
+        # Only now that the Final video is complete, rename the timestamped raw
         # combine to keep its own _raw copy for this run.
         if (
             raw_output is not None

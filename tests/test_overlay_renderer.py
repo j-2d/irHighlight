@@ -609,10 +609,10 @@ class RendererStageTests(unittest.TestCase):
             self.assertIn("Crash", content)
             self.assertIn("quoted", content)
 
-    def test_previous_highlights_is_preserved_as_highlights_raw(self):
+    def test_existing_final_video_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            renderer, _ffmpeg, statuses = make_renderer(root)
+            renderer, _ffmpeg, _statuses = make_renderer(root)
             (root / "output").mkdir(parents=True)
             clip = root / "output" / "clip.mp4"
             clip.write_bytes(b"native")
@@ -626,18 +626,15 @@ class RendererStageTests(unittest.TestCase):
                 result = renderer.render_all(plan, [incident], None, raw, sample_clip=clip)
 
             self.assertTrue(result.final_ok)
-            self.assertEqual(str(target), result.output)
-            self.assertEqual(b"rendered video", target.read_bytes())
-            self.assertEqual(
-                b"previous final", (root / "output" / "highlights_raw.mp4").read_bytes()
-            )
+            self.assertEqual(str(root / "output" / "highlights_1.mp4"), result.output)
+            self.assertEqual(b"previous final", target.read_bytes())
+            self.assertEqual(b"rendered video", (root / "output" / "highlights_1.mp4").read_bytes())
             self.assertEqual(
                 b"raw combine",
                 (root / "output" / "highlights_20261127_120000_raw.mp4").read_bytes(),
             )
-            self.assertTrue(any("highlights_raw.mp4" in line for line in statuses))
 
-    def test_failed_target_unlink_leaves_raw_untouched_and_reports_its_path(self):
+    def test_existing_final_video_remains_when_new_final_move_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             renderer, _ffmpeg, statuses = make_renderer(root)
@@ -649,15 +646,15 @@ class RendererStageTests(unittest.TestCase):
             target = root / "output" / "highlights.mp4"
             target.write_bytes(b"previous final")
             plan, incident = plan_with_clip(clip)
-            original_unlink = Path.unlink
+            original_replace = Path.replace
 
-            def fail_on_target(self, *args, **kwargs):
-                if self == target:
-                    raise OSError("target is locked")
-                return original_unlink(self, *args, **kwargs)
+            def fail_on_final(self, target_path, *args, **kwargs):
+                if Path(target_path).name == "highlights_1.mp4":
+                    raise OSError("final move failed")
+                return original_replace(self, target_path, *args, **kwargs)
 
             with patch.object(renderer_module.shutil, "which", return_value="ffmpeg"), \
-                    patch.object(Path, "unlink", fail_on_target):
+                    patch.object(Path, "replace", fail_on_final):
                 result = renderer.render_all(plan, [incident], None, raw, sample_clip=clip)
 
             self.assertFalse(result.final_ok)

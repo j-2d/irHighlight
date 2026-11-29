@@ -66,8 +66,11 @@ class NativeVideoWatcher:
         """Return the newest post-capture file once its signature is stable."""
 
         deadline = time.monotonic() + max(1.0, timeout)
+        # Allow a small filesystem timestamp tolerance: on Windows/NTFS a freshly
+        # written clip can have an mtime slightly earlier than the capture-start
+        # clock sample, which would wrongly reject a valid Native clip.
         min_mtime_ns = (
-            int(capture_started_at * 1_000_000_000)
+            int(capture_started_at * 1_000_000_000) - 5_000_000
             if capture_started_at is not None else None
         )
         candidate: Path | None = None
@@ -455,6 +458,35 @@ class NativeRecorder(QThread):
         )
         shutil.copy2(source, destination)
         return destination
+
+    def _usable_native_clip(self, incident: Incident) -> Path | None:
+        """Return an existing Native clip that can be reused for a retry.
+
+        A successful retry keeps Native clips that are still usable instead of
+        rerecording them. The original path is stored in metadata because a
+        previous run may have rewritten output_path to a Combined/Final video.
+        """
+        status = str(getattr(incident, "recording_status", "") or "")
+        if status not in {"Recorded", "Recorded (partial)"}:
+            return None
+        metadata = incident.metadata if isinstance(getattr(incident, "metadata", None), dict) else {}
+        candidates: list[Path] = []
+        native_raw = metadata.get("native_clip_path")
+        if native_raw:
+            candidates.append(Path(str(native_raw)).expanduser())
+        output_raw = incident.output_path
+        if output_raw:
+            output_path = Path(str(output_raw)).expanduser()
+            # A Combined/Final video path is never a reusable Native clip.
+            if output_path not in candidates and output_path.name.startswith("clip_"):
+                candidates.append(output_path)
+        for path in candidates:
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    return path
+            except OSError:
+                continue
+        return None
 
     def _apply_camera(self, gateway: IRacingGateway, incident: Incident, index: int, total: int) -> None:
         self.status.emit(f"Clip {index}/{total}: applying iRacing camera for incident car…")
@@ -1415,12 +1447,23 @@ class NativeRecorder(QThread):
                 if self._stop:
                     self.was_cancelled = True
                     break
-                try:
-                    clip = self._record_one(gateway, watchers, incident, index, len(selected))
-                except Exception:
-                    incident.recording_status = "Failed"
-                    self.event_done.emit(incident)
-                    raise
+                reusable = self._usable_native_clip(incident)
+                if reusable is not None:
+                    clip = reusable
+                    incident.output_path = str(clip)
+                    incident.metadata["native_clip_path"] = str(clip)
+                    if not str(getattr(incident, "recording_status", "") or "").startswith("Recorded"):
+                        incident.recording_status = "Recorded"
+                    self.status.emit(
+                        f"Clip {index}/{len(selected)}: reusing existing Native clip {clip.name}."
+                    )
+                else:
+                    try:
+                        clip = self._record_one(gateway, watchers, incident, index, len(selected))
+                    except Exception:
+                        incident.recording_status = "Failed"
+                        self.event_done.emit(incident)
+                        raise
                 if clip:
                     self._clips.append(clip)
                     self._clip_sources.append((incident, clip))

@@ -2536,5 +2536,219 @@ class OverlayRecorderTests(RecorderTestCase):
         self.assertEqual(-1.25, recorder.overlay_settings.broll_time_offset)
 
 
+class RetryAndSafeStopRecoveryTests(RecorderTestCase):
+    def setUp(self):
+        super().setUp()
+        self._original_watcher = recorder_module.NativeVideoWatcher
+        recorder_module.NativeVideoWatcher = ImmediateWatcher
+
+    def tearDown(self):
+        recorder_module.NativeVideoWatcher = self._original_watcher
+        super().tearDown()
+
+    def test_retry_reuses_usable_native_clips_without_rerecording(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            output.mkdir(parents=True)
+            existing = output / "clip_001_replay_incident_marker.mp4"
+            existing.write_bytes(b"native clip")
+
+            incident = make_incident(600)
+            incident.recording_status = "Recorded"
+            incident.output_path = str(existing)
+            incident.metadata["native_clip_path"] = str(existing)
+
+            recorder = NativeRecorder(
+                [incident], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=False,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            recorder._record_one = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("usable Native clip should not be rerecorded")
+            )
+
+            statuses = []
+            done = []
+            errors = []
+            recorder.status.connect(statuses.append)
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual(1, len(done))
+            self.assertTrue(any("reusing existing Native clip" in line for line in statuses))
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertEqual(str(existing), incident.metadata["native_clip_path"])
+            self.assertEqual([existing], recorder._clips)
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("success", manifest["run_status"])
+            self.assertEqual(str(existing), manifest["events"][0]["metadata"]["native_clip_path"])
+
+    def test_retry_reuses_only_usable_selected_clips(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            output.mkdir(parents=True)
+            reusable = output / "clip_001_replay_incident_marker.mp4"
+            reusable.write_bytes(b"native clip")
+            missing = output / "clip_missing.mp4"
+
+            first = make_incident(600)
+            first.recording_status = "Recorded"
+            first.output_path = str(reusable)
+            first.metadata["native_clip_path"] = str(reusable)
+            second = make_incident(1200)
+            second.recording_status = "Failed"
+            second.output_path = str(missing)
+            second.metadata["native_clip_path"] = str(missing)
+
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [first, second], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+                overlay_enabled=False,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            recorded_frames = []
+            original = recorder._record_one
+
+            def track_record(gw, watchers, incident, index, total):
+                recorded_frames.append(incident.frame)
+                return original(gw, watchers, incident, index, total)
+
+            recorder._record_one = track_record
+            errors = []
+            recorder.error.connect(errors.append)
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual([1200], recorded_frames)
+            self.assertEqual("Recorded", first.recording_status)
+            self.assertEqual("Recorded", second.recording_status)
+            self.assertEqual(str(reusable), first.metadata["native_clip_path"])
+            self.assertTrue(Path(second.metadata["native_clip_path"]).is_file())
+            self.assertEqual(recorder.combined_output, Path(first.output_path))
+            self.assertEqual(recorder.combined_output, Path(second.output_path))
+
+    def test_each_retry_attempt_writes_its_own_run_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            output.mkdir(parents=True)
+            incident = make_incident(600)
+
+            first = NativeRecorder(
+                [incident], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=False,
+            )
+            first._run_ffmpeg = fake_combine_ffmpeg
+            first.run()
+
+            second = NativeRecorder(
+                [incident], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=False,
+            )
+            second._run_ffmpeg = fake_combine_ffmpeg
+            second.run()
+
+            manifests = sorted(output.glob("highlight_manifest*.json"))
+            self.assertEqual(
+                ["highlight_manifest.json", "highlight_manifest_1.json"],
+                [path.name for path in manifests],
+            )
+            first_manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+            second_manifest = json.loads(manifests[1].read_text(encoding="utf-8"))
+            self.assertEqual("success", first_manifest["run_status"])
+            self.assertEqual("success", second_manifest["run_status"])
+            self.assertNotEqual(first_manifest["created_at"], "")
+
+    def test_successful_retry_does_not_overwrite_existing_final_video(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            output.mkdir(parents=True)
+            existing_final = output / "highlights.mp4"
+            existing_final.write_bytes(b"original final")
+            incident = make_incident(600)
+
+            recorder = NativeRecorder(
+                [incident], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=True,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+
+            def fake_render_all(self, plan, incidents, broll, raw, sample_clip=None):
+                archived = output / f"{raw.stem}_raw{raw.suffix}"
+                if raw.exists():
+                    raw.replace(archived)
+                else:
+                    archived.write_bytes(b"combined")
+                self.last_combined_output = archived
+                target = self._output_path("highlights", ".mp4")
+                target.write_bytes(b"retry final")
+                return RenderResult(True, True, [], True, str(target), str(archived), "")
+
+            done = []
+            errors = []
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+            with patch.object(recorder_module.OverlayRenderer, "render_all", fake_render_all):
+                recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual(1, len(done))
+            self.assertEqual(b"original final", existing_final.read_bytes())
+            retry_final = output / "highlights_1.mp4"
+            self.assertEqual(b"retry final", retry_final.read_bytes())
+            self.assertEqual(str(retry_final), done[0])
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(str(retry_final), manifest["final_output"])
+
+    def test_stop_safely_is_never_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, overlay_enabled=False,
+            )
+            original = recorder._record_one
+
+            def record_and_stop(*args, **kwargs):
+                clip = original(*args, **kwargs)
+                recorder._stop = True
+                return clip
+
+            recorder._record_one = record_and_stop
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            done = []
+            cancelled = []
+            errors = []
+            recorder.done.connect(done.append)
+            recorder.cancelled.connect(cancelled.append)
+            recorder.error.connect(errors.append)
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual([], done)
+            self.assertEqual(1, len(cancelled))
+            self.assertEqual("stopped", recorder.run_status)
+            self.assertNotEqual("success", recorder.run_status)
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("stopped", manifest["run_status"])
+
+
 if __name__ == "__main__":
     unittest.main()
