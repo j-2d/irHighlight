@@ -420,7 +420,9 @@ class MainWindow(QMainWindow):
         sessions_layout.addWidget(sessions_note)
         layout.addWidget(sessions_box)
 
-        filters_box = QGroupBox("Event sources and filters")
+        filters_box = QGroupBox(
+            "Event sources (inclusion defaults for newly discovered Events)"
+        )
         filters_layout = QHBoxLayout(filters_box)
         self.chk_race_start = QCheckBox("Race start")
         self.chk_marker = QCheckBox("Replay markers")
@@ -438,10 +440,7 @@ class MainWindow(QMainWindow):
             "offtrack": self.chk_offtrack,
             "near_miss": self.chk_nearmiss,
         }
-        for key, checkbox in self.filter_checkboxes.items():
-            checkbox.toggled.connect(
-                lambda checked, source_key=key: self._set_source_included(source_key, checked)
-            )
+        for checkbox in self.filter_checkboxes.values():
             filters_layout.addWidget(checkbox)
         filters_layout.addStretch()
         self.hints_btn = QPushButton("Find candidates")
@@ -1126,22 +1125,14 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
 
-    def _visible_events(self) -> list[Incident]:
-        current = self._current_replay_session_num
-        if current is None:
-            return list(self.incidents)
-        visible: list[Incident] = []
-        for event in self.incidents:
-            if event.session_num is None or int(event.session_num) == current:
-                visible.append(event)
-        return visible
-
     def _rebuild_event_table(self) -> None:
         self._updating_table = True
         try:
             self.table.setRowCount(0)
             self._row_by_event_id.clear()
-            for event in self._visible_events():
+            # The review table shows every discovered Event; discovery-side
+            # session scoping decides what to scan, never what to display.
+            for event in self.incidents:
                 self._insert_event_row(self.table.rowCount(), event)
         finally:
             self._updating_table = False
@@ -1306,20 +1297,6 @@ class MainWindow(QMainWindow):
         key = self._filter_key(event)
         return self.filter_checkboxes[key].isChecked()
 
-    def _set_source_included(self, key: str, checked: bool) -> None:
-        """Apply a source toggle only to events from that source.
-
-        Leaving other rows alone keeps manual per-event choices intact, and
-        re-enabling a source restores the events it had excluded.
-        """
-
-        for event in self.incidents:
-            if self._filter_key(event) != key:
-                continue
-            if event.include != bool(checked):
-                event.include = bool(checked)
-                self._set_event_checkbox(event, bool(checked))
-
     def _set_event_checkbox(self, event: Incident, checked: bool) -> None:
         row = self._row_by_event_id.get(event.event_id)
         if row is None:
@@ -1442,12 +1419,20 @@ class MainWindow(QMainWindow):
         return str(event.severity or "").strip() or "—"
 
     def _add_event(self, event: Incident) -> None:
-        if event.event_id in self._events_by_id:
+        reviewed = self._events_by_id.get(event.event_id)
+        if reviewed is not None:
+            # Stable identity: the Event already in the review table wins. Keep
+            # that object (and its row) rather than substituting the fresh scan
+            # result, so user-owned include / driver_names / drivers_edited
+            # survive and run-owned recording_status / output_path are not
+            # clobbered.
             return
         if self._is_duplicate_event(event):
             self._log("Skipped duplicate event near replay frame "
                       f"{event.frame if event.frame is not None else 'unknown'}.")
             return
+        # A new Event starts from the current source toggle; it never rewrites
+        # the review decision on an Event that is already in the table.
         event.include = event.include and self._enabled_for(event)
         keys = [self._event_order_key(existing) for existing in self.incidents]
         # bisect_right keeps events with the same replay position in the order
@@ -1456,16 +1441,13 @@ class MainWindow(QMainWindow):
         self.incidents.insert(insert_at, event)
         self._events_by_id[event.event_id] = event
 
-        visible = self._visible_events()
-        if event in visible:
-            row = visible.index(event)
-            self.table.insertRow(row)
-            self._insert_event_row(row, event)
-            self._row_by_event_id = {
-                incident.event_id: index
-                for index, incident in enumerate(visible)
-                if self.table.item(index, 1) is not None
-            }
+        self.table.insertRow(insert_at)
+        self._insert_event_row(insert_at, event)
+        self._row_by_event_id = {
+            incident.event_id: index
+            for index, incident in enumerate(self.incidents)
+            if self.table.item(index, 1) is not None
+        }
         self._update_controls()
 
     def _insert_event_row(self, row: int, event: Incident) -> None:
@@ -1616,6 +1598,8 @@ class MainWindow(QMainWindow):
         if not self._discovery_ready():
             self._show_error(self._discovery_unavailable_reason())
             return
+        # Every discovered Event has a row, so the Include checkboxes in the
+        # review table are the only selection mechanism for a Recording run.
         selected = [event for event in self.incidents if event.include]
         if not selected:
             self._show_error("Select at least one event to record.")
