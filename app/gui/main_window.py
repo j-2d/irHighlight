@@ -91,6 +91,20 @@ class CollapsibleSection(QWidget):
         self.content.setLayout(layout)
 
 
+def _advanced_strip(title: str, toggle: QToolButton) -> QWidget:
+    """An always-visible label plus the checkable Show/Hide control."""
+
+    strip = QWidget()
+    row = QHBoxLayout(strip)
+    row.setContentsMargins(0, 0, 0, 0)
+    label = QLabel(title)
+    label.setWordWrap(True)
+    row.addWidget(label)
+    row.addStretch()
+    row.addWidget(toggle)
+    return strip
+
+
 class StatusLabel(QLabel):
     """A QLabel that publishes its authoritative text for observers.
 
@@ -337,15 +351,11 @@ class MainWindow(QMainWindow):
         race_grid.addWidget(self.race_start_scan_btn, 2, 3)
         race_grid.addWidget(self.refresh_cameras_btn, 2, 4)
         race_grid.addWidget(self.race_start_status, 3, 0, 1, 5)
-        self.race_start_section = CollapsibleSection("Race start clip", expanded=False)
+        self.race_start_section = CollapsibleSection("Race start clip", expanded=True)
         self.race_start_section.setContentLayout(race_grid)
         settings_grid.addWidget(self.race_start_section, 1, 1)
 
-        overlay_box = QGroupBox()
-        overlay_grid = QGridLayout(overlay_box)
-        self.overlay_enabled = QCheckBox(
-            "Create the Final video with Overlays (titles, intro, leaderboard)"
-        )
+        self.overlay_enabled = QCheckBox("Create the Final video with Overlays")
         self.overlay_enabled.setToolTip(
             "Overlays create the Final video. Uncheck for Native-only mode (diagnostic): "
             "Native clips and a Combined video, with no Final video."
@@ -416,43 +426,75 @@ class MainWindow(QMainWindow):
         self.overlay_time_offset.setToolTip(
             "Correction for native clips that start with a pause; shifts all overlay cue times."
         )
-        for spinbox in (self.overlay_width, self.overlay_height, self.overlay_fps):
+        for spinbox, accessible_name in (
+            (self.overlay_width, "Fallback width"),
+            (self.overlay_height, "Fallback height"),
+            (self.overlay_fps, "Fallback FPS"),
+        ):
             spinbox.setToolTip("Fallback only when FFmpeg cannot read the native clip geometry.")
-        overlay_grid.addWidget(self.overlay_enabled, 0, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("Video title"), 2, 0)
-        overlay_grid.addWidget(self.event_name, 2, 1)
-        overlay_grid.addWidget(self.detected_track, 2, 2)
-        overlay_grid.addWidget(QLabel("Intro length:"), 3, 0)
-        overlay_grid.addWidget(self.intro_seconds, 3, 1)
-        overlay_grid.addWidget(self.broll_enabled, 4, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("B-roll camera group:"), 5, 0)
-        overlay_grid.addWidget(self.broll_camera_group, 5, 1)
-        overlay_grid.addWidget(QLabel("Cam #:"), 5, 2)
-        overlay_grid.addWidget(self.broll_camera_index, 5, 3)
-        overlay_grid.addWidget(QLabel("B-roll start frame:"), 6, 0)
-        overlay_grid.addWidget(self.broll_start_frame, 6, 1)
-        overlay_grid.addWidget(QLabel("B-roll length:"), 6, 2)
-        overlay_grid.addWidget(self.broll_seconds, 6, 3)
-        overlay_grid.addWidget(QLabel("B-roll time offset:"), 7, 0)
-        overlay_grid.addWidget(self.broll_time_offset, 7, 1)
-        overlay_grid.addWidget(self.leaderboard_enabled, 8, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("Leaderboard rows:"), 9, 0)
-        overlay_grid.addWidget(self.leaderboard_rows, 9, 1)
-        overlay_grid.addWidget(QLabel("Font family:"), 10, 0)
-        overlay_grid.addWidget(self.overlay_font_family, 10, 1)
-        overlay_grid.addWidget(QLabel("Fonts folder:"), 11, 0)
-        overlay_grid.addWidget(self.overlay_fonts_dir, 11, 1)
-        overlay_grid.addWidget(self.font_dir_btn, 11, 2)
-        overlay_grid.addWidget(QLabel("Cue time offset:"), 12, 0)
-        overlay_grid.addWidget(self.overlay_time_offset, 12, 1)
-        overlay_grid.addWidget(QLabel("Fallback size:"), 13, 0)
-        overlay_grid.addWidget(self.overlay_width, 13, 1)
-        overlay_grid.addWidget(self.overlay_height, 13, 2)
-        overlay_grid.addWidget(self.overlay_fps, 13, 3)
+            spinbox.setAccessibleName(accessible_name)
+
+        # Primary controls stay visible in a compact two-column grid.
+        primary_host = QWidget()
+        primary_host.setObjectName("overlayPrimaryGrid")
+        primary_grid = QGridLayout(primary_host)
+        primary_grid.setContentsMargins(0, 0, 0, 0)
+        primary_grid.addWidget(self.overlay_enabled, 0, 0, 1, 2)
+        primary_grid.addWidget(QLabel("Video title"), 1, 0)
+        primary_grid.addWidget(self.event_name, 1, 1)
+        primary_grid.addWidget(self.detected_track, 2, 0, 1, 2)
+        primary_grid.addWidget(QLabel("Intro length:"), 3, 0)
+        primary_grid.addWidget(self.intro_seconds, 3, 1)
+        primary_grid.addWidget(QLabel("Leaderboard rows:"), 4, 0)
+        primary_grid.addWidget(self.leaderboard_rows, 4, 1)
+        primary_grid.addWidget(self.leaderboard_enabled, 5, 0, 1, 2)
+
+        self.overlay_advanced_toggle = QToolButton()
+        self.overlay_advanced_toggle.setObjectName("overlayAdvancedToggle")
+        self.overlay_advanced_toggle.setCheckable(True)
+        self.overlay_advanced_toggle.setText("Show ▸")
+        self.overlay_advanced_toggle.toggled.connect(self._on_overlay_advanced_toggled)
+
+        self.overlay_advanced_panel = QWidget()
+        self.overlay_advanced_panel.setObjectName("overlayAdvancedPanel")
+        advanced_grid = QGridLayout(self.overlay_advanced_panel)
+        advanced_grid.setContentsMargins(0, 0, 0, 0)
+        advanced_grid.addWidget(self.broll_enabled, 0, 0, 1, 4)
+        advanced_grid.addWidget(QLabel("B-roll camera group:"), 1, 0)
+        advanced_grid.addWidget(self.broll_camera_group, 1, 1)
+        advanced_grid.addWidget(QLabel("Cam #:"), 1, 2)
+        advanced_grid.addWidget(self.broll_camera_index, 1, 3)
+        advanced_grid.addWidget(QLabel("B-roll start frame:"), 2, 0)
+        advanced_grid.addWidget(self.broll_start_frame, 2, 1)
+        advanced_grid.addWidget(QLabel("B-roll length:"), 2, 2)
+        advanced_grid.addWidget(self.broll_seconds, 2, 3)
+        advanced_grid.addWidget(QLabel("B-roll time offset:"), 3, 0)
+        advanced_grid.addWidget(self.broll_time_offset, 3, 1)
+        advanced_grid.addWidget(QLabel("Font family:"), 4, 0)
+        advanced_grid.addWidget(self.overlay_font_family, 4, 1)
+        advanced_grid.addWidget(QLabel("Fonts folder:"), 5, 0)
+        advanced_grid.addWidget(self.overlay_fonts_dir, 5, 1)
+        advanced_grid.addWidget(self.font_dir_btn, 5, 2)
+        advanced_grid.addWidget(QLabel("Cue time offset:"), 6, 0)
+        advanced_grid.addWidget(self.overlay_time_offset, 6, 1)
+        advanced_grid.addWidget(QLabel("Fallback size:"), 7, 0)
+        advanced_grid.addWidget(self.overlay_width, 7, 1)
+        advanced_grid.addWidget(self.overlay_height, 7, 2)
+        advanced_grid.addWidget(self.overlay_fps, 7, 3)
+        self.overlay_advanced_panel.setVisible(False)
+
+        overlay_content = QVBoxLayout()
+        overlay_content.addWidget(primary_host)
+        overlay_content.addWidget(_advanced_strip(
+            "Advanced Options — B-roll, fonts, cue time offset, fallback size/FPS",
+            self.overlay_advanced_toggle,
+        ))
+        overlay_content.addWidget(self.overlay_advanced_panel)
+
         self.overlay_section = CollapsibleSection(
-            "Overlay (titles, intro and leaderboard)", expanded=False
+            "Overlay (titles, intro and leaderboard)", expanded=True
         )
-        self.overlay_section.setContentLayout(overlay_grid)
+        self.overlay_section.setContentLayout(overlay_content)
         settings_grid.addWidget(self.overlay_section, 2, 1)
         layout.addWidget(settings_grid_host)
         # Kept outside the collapsed Overlay section so the diagnostic promise
@@ -526,7 +568,26 @@ class MainWindow(QMainWindow):
         layout.addWidget(filters_box)
 
         thresholds_box = QGroupBox("Candidate thresholds")
-        thresholds_grid = QGridLayout(thresholds_box)
+        thresholds_layout = QVBoxLayout(thresholds_box)
+        summary = QLabel(
+            "Detection limits are hidden until Advanced Options is opened."
+        )
+        summary.setWordWrap(True)
+        thresholds_layout.addWidget(summary)
+
+        self.candidate_advanced_toggle = QToolButton()
+        self.candidate_advanced_toggle.setObjectName("candidateAdvancedToggle")
+        self.candidate_advanced_toggle.setCheckable(True)
+        self.candidate_advanced_toggle.setText("Show ▸")
+        self.candidate_advanced_toggle.toggled.connect(self._on_candidate_advanced_toggled)
+        thresholds_layout.addWidget(
+            _advanced_strip("Advanced Options", self.candidate_advanced_toggle)
+        )
+
+        self.candidate_advanced_panel = QWidget()
+        self.candidate_advanced_panel.setObjectName("candidateAdvancedPanel")
+        thresholds_grid = QGridLayout(self.candidate_advanced_panel)
+        thresholds_grid.setContentsMargins(0, 0, 0, 0)
         self.threshold_player_incident = QSpinBox()
         self.threshold_player_incident.setRange(1, 50)
         self.threshold_player_incident.setSuffix(" incidents")
@@ -569,6 +630,8 @@ class MainWindow(QMainWindow):
         thresholds_grid.addWidget(self.threshold_crash, 1, 3)
         thresholds_grid.addWidget(QLabel("Near-miss lap gap:"), 2, 0)
         thresholds_grid.addWidget(self.threshold_nearmiss, 2, 1)
+        self.candidate_advanced_panel.setVisible(False)
+        thresholds_layout.addWidget(self.candidate_advanced_panel)
         settings_grid.addWidget(thresholds_box, 2, 0)
 
         self.table = QTableWidget(0, 9)
@@ -746,10 +809,22 @@ class MainWindow(QMainWindow):
             f"QLabel#connectionIcon {{ color: {color}; }}"
         )
 
+    def _on_candidate_advanced_toggled(self, expanded: bool) -> None:
+        self.candidate_advanced_toggle.setText("Hide ▾" if expanded else "Show ▸")
+        self.candidate_advanced_panel.setVisible(expanded)
+        self._save_advanced_view_state()
+
+    def _on_overlay_advanced_toggled(self, expanded: bool) -> None:
+        self.overlay_advanced_toggle.setText("Hide ▾" if expanded else "Show ▸")
+        self.overlay_advanced_panel.setVisible(expanded)
+        self._save_advanced_view_state()
+
     def _apply_settings(self, settings: AppSettings) -> None:
         self._loading_settings = True
         try:
             self._current_settings = settings
+            self.candidate_advanced_toggle.setChecked(settings.candidate_advanced_expanded)
+            self.overlay_advanced_toggle.setChecked(settings.overlay_advanced_expanded)
             self.pre.setValue(settings.pre_roll)
             self.post.setValue(settings.post_roll)
             self.output.setText(settings.output_dir)
@@ -870,8 +945,27 @@ class MainWindow(QMainWindow):
         )
 
     def _save_settings(self, announce: bool = True) -> None:
+        self._persist_settings(self._settings_from_ui(), announce)
+
+    def _save_advanced_view_state(self) -> None:
+        """Persist the two Advanced strip flags even during a Recording run.
+
+        Ordinary autosave skips writes while a run is active so locked
+        settings cannot change mid-flight. View state is the deliberate
+        exception: build it from the loaded snapshot instead of the widgets so
+        a mid-run toggle never carries ordinary programmatic edits with it.
+        """
+        if self._loading_settings:
+            return
+        settings = replace(
+            self._current_settings,
+            candidate_advanced_expanded=self.candidate_advanced_toggle.isChecked(),
+            overlay_advanced_expanded=self.overlay_advanced_toggle.isChecked(),
+        )
+        self._persist_settings(settings, announce=False)
+
+    def _persist_settings(self, settings: AppSettings, announce: bool) -> None:
         try:
-            settings = self._settings_from_ui()
             self.settings_store.save(settings)
             self._current_settings = settings
             self._save_error_reported = False
