@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
+from app.core.event_identity import make_event_id
 from app.core.models import Incident
 from app.core.settings import AppSettings
 from app.gui import main_window as main_window_module
@@ -320,7 +321,7 @@ class EventTableTests(unittest.TestCase):
                 else:
                     self.assertEqual(QColor(expected), color)
 
-    def test_source_filter_and_row_checkbox_toggle_event_include(self):
+    def test_source_toggle_leaves_existing_event_includes_alone(self):
         event = self._marker()
         self.window._add_event(event)
         checkbox = self.window.table.cellWidget(0, 0)
@@ -330,10 +331,14 @@ class EventTableTests(unittest.TestCase):
         for checked in (False, True):
             with self.subTest(source_filter_checked=checked):
                 self.window.chk_marker.setChecked(checked)
-                self.assertEqual(checked, event.include)
-                self.assertEqual(checked, checkbox.isChecked())
+                # A toggle only sets the default for Events discovered later.
+                self.assertTrue(event.include)
+                self.assertTrue(checkbox.isChecked())
+                self.assertEqual(
+                    checked, self.window.settings_store.load().filters["replay_marker"]
+                )
 
-        # A per-row change leaves the source filter alone.
+        # A row checkbox is the only selection mechanism for an existing Event.
         checkbox.setChecked(False)
         self.assertFalse(event.include)
         self.assertTrue(self.window.chk_marker.isChecked())
@@ -857,11 +862,198 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(2, self.window.table.rowCount())
         self.assertEqual({100, 200}, {e.frame for e in self.window.incidents})
 
-        # Current Replay Session scope: other-session Event is retained but not shown.
+        # Scan scope stays the current Replay Session, but the review table
+        # hides nothing: an Event from another Session still gets a row.
         self.window._add_event(other_session)
         self.assertEqual(3, len(self.window.incidents))
-        self.assertEqual(2, self.window.table.rowCount())
-        self.assertTrue(all(e.session_num == 2 for e in self.window._visible_events()))
+        self.assertEqual(3, self.window.table.rowCount())
+        self.assertEqual({1, 2}, {e.session_num for e in self.window.incidents})
+
+    def test_review_table_workflow_keeps_visibility_defaults_and_edits(self):
+        # Two replay sessions are available; start scoped to the current S2,
+        # then include both sessions so every discovered Event is genuinely
+        # eligible for the table regardless of its Session.
+        self.window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 1, "session_type": "Practice", "session_name": "Practice", "label": "Practice (S1)"},
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"},
+            ],
+        })
+        self.window.sessions_all_btn.click()
+        # Spin starts out disabled: a creation-time inclusion default, not a
+        # reason to hide a row.
+        self.window.chk_spin.setChecked(False)
+
+        marker_id = make_event_id("tape-review", 600, "Replay incident marker")
+        spin_id = make_event_id("tape-review", 660, "Spin")
+        other_id = make_event_id("tape-review", 300, "Replay incident marker", "s1")
+        later_spin_id = make_event_id("tape-review", 720, "Spin", "dana")
+
+        marker = self._marker(
+            event_id=marker_id, frame=600, time=10.0, session_num=2, driver_name="Alice",
+        )
+        spin = self._hint(
+            event_id=spin_id, kind="Spin", severity="Medium", source="Telemetry heuristic",
+            frame=660, time=11.0, session_num=2, car_idx=4, driver_name="Bob",
+        )
+        other_session = self._marker(
+            event_id=other_id, frame=300, time=5.0, session_num=1, driver_name="Carol",
+        )
+        later_spin = self._hint(
+            event_id=later_spin_id, kind="Spin", severity="Medium", source="Telemetry heuristic",
+            frame=720, time=12.0, session_num=2, car_idx=5, driver_name="Dana",
+        )
+
+        scanners = []
+
+        class _Signal:
+            def __init__(self):
+                self._slots = []
+
+            def connect(self, slot):
+                self._slots.append(slot)
+
+            def emit(self, *args):
+                for slot in list(self._slots):
+                    slot(*args)
+
+        class FakeScanner:
+            def __init__(self, *args, **kwargs):
+                self.selected_session_nums = kwargs.get("selected_session_nums")
+                self.status = _Signal()
+                self.incident_found = _Signal()
+                self.progress = _Signal()
+                self.error = _Signal()
+                self.scan_complete = _Signal()
+                self.started = False
+                scanners.append(self)
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                return None
+
+            def isRunning(self):
+                return False
+
+        def row_for(event_id):
+            for row in range(self.window.table.rowCount()):
+                item = self.window.table.item(row, 1)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == event_id:
+                    return row
+            self.fail(f"No table row for Event {event_id}")
+
+        with patch.object(main_window_module, "OfficialIncidentScanner", FakeScanner), \
+                patch.object(main_window_module, "_fetch_driver_names", return_value={}):
+            self.window._start_official_scan()
+            for event in (marker, spin, other_session):
+                scanners[0].incident_found.emit(event)
+            self.window._official_scan_complete(([marker, spin, other_session], False))
+
+            # (a) Every discovered Event has a row: the disabled-source Spin
+            # and the Event from another Replay Session are both visible.
+            self.assertEqual(3, self.window.table.rowCount())
+            self.assertEqual(
+                {marker_id, spin_id, other_id},
+                {
+                    self.window.table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+                    for row in range(self.window.table.rowCount())
+                },
+            )
+            spin_row = row_for(spin_id)
+            self.assertFalse(self.window.table.cellWidget(spin_row, 0).isChecked())
+            self.assertEqual("Bob", self.window.table.item(spin_row, 3).text())
+            other_row = row_for(other_id)
+            self.assertIn("S1", self.window.table.item(other_row, 2).text())
+
+            # (b) Toggling the source after discovery leaves existing rows'
+            # inclusion and Drivers untouched, but changes the default for a
+            # newly discovered Event from that source.
+            self.window.chk_spin.setChecked(True)
+            self.assertFalse(self.window.table.cellWidget(spin_row, 0).isChecked())
+            self.assertEqual("Bob", self.window.table.item(spin_row, 3).text())
+            marker_row = row_for(marker_id)
+            self.assertTrue(self.window.table.cellWidget(marker_row, 0).isChecked())
+            self.assertEqual("Alice", self.window.table.item(marker_row, 3).text())
+            self.assertTrue(self.window.table.cellWidget(other_row, 0).isChecked())
+            self.assertEqual("Carol", self.window.table.item(other_row, 3).text())
+
+            self.window._start_official_scan()
+            scanners[1].incident_found.emit(later_spin)
+            self.window._official_scan_complete(([later_spin], False))
+            self.assertEqual(4, self.window.table.rowCount())
+            later_row = row_for(later_spin_id)
+            self.assertTrue(self.window.table.cellWidget(later_row, 0).isChecked())
+            self.assertEqual("Dana", self.window.table.item(later_row, 3).text())
+
+            # (c) A user edits one row, then a fresh object with the SAME stable
+            # id is rediscovered with conflicting values. The reviewed Event
+            # wins: row count, identity, inclusion, Drivers and run-owned
+            # recording fields all survive.
+            self.window.table.cellWidget(marker_row, 0).setChecked(False)
+            self.window.table.item(marker_row, 3).setText("Alice, Carol")
+            marker.recording_status = "Recorded"
+            marker.output_path = "C:/clips/marker.mp4"
+
+            fresh_marker = self._marker(
+                event_id=marker_id, frame=600, time=10.0, session_num=2,
+                driver_name="Zed", driver_names=["Zed"], include=True,
+            )
+            fresh_marker.recording_status = "Pending"
+            fresh_marker.output_path = None
+            self.window._start_official_scan()
+            scanners[2].incident_found.emit(fresh_marker)
+            self.window._official_scan_complete(([fresh_marker], False))
+
+            self.assertEqual(4, self.window.table.rowCount())
+            marker_row = row_for(marker_id)
+            self.assertEqual(
+                marker_id, self.window.table.item(marker_row, 1).data(Qt.ItemDataRole.UserRole)
+            )
+            self.assertFalse(self.window.table.cellWidget(marker_row, 0).isChecked())
+            self.assertEqual("Alice, Carol", self.window.table.item(marker_row, 3).text())
+            reviewed = next(e for e in self.window.incidents if e.event_id == marker_id)
+            self.assertIs(marker, reviewed)
+            self.assertFalse(reviewed.include)
+            self.assertEqual(["Alice", "Carol"], reviewed.driver_names)
+            self.assertTrue(reviewed.drivers_edited)
+            self.assertEqual("Recorded", reviewed.recording_status)
+            self.assertEqual("C:/clips/marker.mp4", reviewed.output_path)
+
+            # (d) A Recording run receives exactly the Events whose Include
+            # checkbox is on in the table.
+            recorder_calls = []
+
+            class FakeRecorder:
+                def __init__(self, events, *args, **kwargs):
+                    recorder_calls.append(events)
+                    self.status = _Signal()
+                    self.progress = _Signal()
+                    self.event_done = _Signal()
+                    self.error = _Signal()
+                    self.done = _Signal()
+                    self.cancelled = _Signal()
+                    self.finished = _Signal()
+
+                def start(self):
+                    return None
+
+                def stop(self):
+                    return None
+
+                def isRunning(self):
+                    return False
+
+            with patch.object(main_window_module, "NativeRecorder", FakeRecorder):
+                self.window._start_recording()
+            try:
+                self.assertEqual([other_session, later_spin], recorder_calls[0])
+            finally:
+                self.window._finish_activity("record")
 
     def test_manual_race_start_marks_override_heuristic_detection(self):
         self.window._iracing_ready = True
