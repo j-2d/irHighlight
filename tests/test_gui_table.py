@@ -196,6 +196,24 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
         self.assertEqual("Player incident count", self.window.chk_player_incident.text())
 
+    def test_overlay_checkbox_and_native_only_diagnostic_label_are_clear(self):
+        checkbox = self.window.overlay_enabled
+        self.assertIn("Final video", checkbox.text())
+        self.assertIn("Overlays", checkbox.text())
+        self.assertIn("Native-only mode (diagnostic)", checkbox.toolTip())
+
+        notes = [
+            label for label in self.window.findChildren(QLabel)
+            if "Native-only mode (diagnostic)" in label.text()
+        ]
+        self.assertEqual(1, len(notes))
+        note = notes[0]
+        self.assertFalse(note.isHidden())
+        self.assertIn("Native clips", note.text())
+        self.assertIn("Combined video", note.text())
+        self.assertIn("no Final video", note.text())
+        self.assertIn("Native-only mode (diagnostic)", note.toolTip())
+
     def test_drivers_cell_seeds_names_and_is_the_only_editable_cell(self):
         event = self._marker(driver_names=["Alice", "Bob"], driver_name="Alice", car_idx_b=4)
         self.window._driver_names = {4: "Carol"}

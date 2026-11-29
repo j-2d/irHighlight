@@ -292,7 +292,23 @@ class MainWindow(QMainWindow):
 
         overlay_box = QGroupBox()
         overlay_grid = QGridLayout(overlay_box)
-        self.overlay_enabled = QCheckBox("Enable rendered overlays")
+        self.overlay_enabled = QCheckBox(
+            "Create the Final video with Overlays (titles, intro, leaderboard)"
+        )
+        self.overlay_enabled.setToolTip(
+            "Overlays create the Final video. Uncheck for Native-only mode (diagnostic): "
+            "Native clips and a Combined video, with no Final video."
+        )
+        self.native_only_note = QLabel(
+            "Native-only mode (diagnostic): produces Native clips and a Combined video "
+            "with no Final video."
+        )
+        self.native_only_note.setObjectName("nativeOnlyNote")
+        self.native_only_note.setWordWrap(True)
+        self.native_only_note.setToolTip(
+            "Native-only mode (diagnostic): with Overlays unchecked, a run produces "
+            "Native clips and a Combined video, with no Final video."
+        )
         self.event_name = QLineEdit()
         self.event_name.setPlaceholderText("Defaults to the detected track name")
         self.detected_track = QLabel("Detected: —")
@@ -352,41 +368,44 @@ class MainWindow(QMainWindow):
         for spinbox in (self.overlay_width, self.overlay_height, self.overlay_fps):
             spinbox.setToolTip("Fallback only when FFmpeg cannot read the native clip geometry.")
         overlay_grid.addWidget(self.overlay_enabled, 0, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("Video title"), 1, 0)
-        overlay_grid.addWidget(self.event_name, 1, 1)
-        overlay_grid.addWidget(self.detected_track, 1, 2)
-        overlay_grid.addWidget(QLabel("Intro length:"), 2, 0)
-        overlay_grid.addWidget(self.intro_seconds, 2, 1)
-        overlay_grid.addWidget(self.broll_enabled, 3, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("B-roll camera group:"), 4, 0)
-        overlay_grid.addWidget(self.broll_camera_group, 4, 1)
-        overlay_grid.addWidget(QLabel("Cam #:"), 4, 2)
-        overlay_grid.addWidget(self.broll_camera_index, 4, 3)
-        overlay_grid.addWidget(QLabel("B-roll start frame:"), 5, 0)
-        overlay_grid.addWidget(self.broll_start_frame, 5, 1)
-        overlay_grid.addWidget(QLabel("B-roll length:"), 5, 2)
-        overlay_grid.addWidget(self.broll_seconds, 5, 3)
-        overlay_grid.addWidget(QLabel("B-roll time offset:"), 6, 0)
-        overlay_grid.addWidget(self.broll_time_offset, 6, 1)
-        overlay_grid.addWidget(self.leaderboard_enabled, 7, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("Leaderboard rows:"), 8, 0)
-        overlay_grid.addWidget(self.leaderboard_rows, 8, 1)
-        overlay_grid.addWidget(QLabel("Font family:"), 9, 0)
-        overlay_grid.addWidget(self.overlay_font_family, 9, 1)
-        overlay_grid.addWidget(QLabel("Fonts folder:"), 10, 0)
-        overlay_grid.addWidget(self.overlay_fonts_dir, 10, 1)
-        overlay_grid.addWidget(self.font_dir_btn, 10, 2)
-        overlay_grid.addWidget(QLabel("Cue time offset:"), 11, 0)
-        overlay_grid.addWidget(self.overlay_time_offset, 11, 1)
-        overlay_grid.addWidget(QLabel("Fallback size:"), 12, 0)
-        overlay_grid.addWidget(self.overlay_width, 12, 1)
-        overlay_grid.addWidget(self.overlay_height, 12, 2)
-        overlay_grid.addWidget(self.overlay_fps, 12, 3)
+        overlay_grid.addWidget(QLabel("Video title"), 2, 0)
+        overlay_grid.addWidget(self.event_name, 2, 1)
+        overlay_grid.addWidget(self.detected_track, 2, 2)
+        overlay_grid.addWidget(QLabel("Intro length:"), 3, 0)
+        overlay_grid.addWidget(self.intro_seconds, 3, 1)
+        overlay_grid.addWidget(self.broll_enabled, 4, 0, 1, 3)
+        overlay_grid.addWidget(QLabel("B-roll camera group:"), 5, 0)
+        overlay_grid.addWidget(self.broll_camera_group, 5, 1)
+        overlay_grid.addWidget(QLabel("Cam #:"), 5, 2)
+        overlay_grid.addWidget(self.broll_camera_index, 5, 3)
+        overlay_grid.addWidget(QLabel("B-roll start frame:"), 6, 0)
+        overlay_grid.addWidget(self.broll_start_frame, 6, 1)
+        overlay_grid.addWidget(QLabel("B-roll length:"), 6, 2)
+        overlay_grid.addWidget(self.broll_seconds, 6, 3)
+        overlay_grid.addWidget(QLabel("B-roll time offset:"), 7, 0)
+        overlay_grid.addWidget(self.broll_time_offset, 7, 1)
+        overlay_grid.addWidget(self.leaderboard_enabled, 8, 0, 1, 3)
+        overlay_grid.addWidget(QLabel("Leaderboard rows:"), 9, 0)
+        overlay_grid.addWidget(self.leaderboard_rows, 9, 1)
+        overlay_grid.addWidget(QLabel("Font family:"), 10, 0)
+        overlay_grid.addWidget(self.overlay_font_family, 10, 1)
+        overlay_grid.addWidget(QLabel("Fonts folder:"), 11, 0)
+        overlay_grid.addWidget(self.overlay_fonts_dir, 11, 1)
+        overlay_grid.addWidget(self.font_dir_btn, 11, 2)
+        overlay_grid.addWidget(QLabel("Cue time offset:"), 12, 0)
+        overlay_grid.addWidget(self.overlay_time_offset, 12, 1)
+        overlay_grid.addWidget(QLabel("Fallback size:"), 13, 0)
+        overlay_grid.addWidget(self.overlay_width, 13, 1)
+        overlay_grid.addWidget(self.overlay_height, 13, 2)
+        overlay_grid.addWidget(self.overlay_fps, 13, 3)
         self.overlay_section = CollapsibleSection(
             "Overlay (titles, intro and leaderboard)", expanded=False
         )
         self.overlay_section.setContentLayout(overlay_grid)
         layout.addWidget(self.overlay_section)
+        # Kept outside the collapsed Overlay section so the diagnostic promise
+        # is always visible, even when Overlays are not expanded.
+        layout.addWidget(self.native_only_note)
 
         sessions_box = QGroupBox("Sessions to scan")
         sessions_layout = QVBoxLayout(sessions_box)
@@ -1696,6 +1715,12 @@ class MainWindow(QMainWindow):
         # Overlay fields are passed from saved settings so the recording worker
         # does not depend on individual GUI widgets.
         overlay_settings = self.settings_store.load()
+        # Remember what this run promised so the completion message can say
+        # "Final video" or "Native-only (diagnostic)" as appropriate. getattr
+        # keeps callers with partial settings doubles working.
+        self._record_output_mode = (
+            "overlays" if getattr(overlay_settings, "overlay_enabled", False) else "native_only"
+        )
         self._record_failed = False
         self._begin_activity("record")
         self.progress.setRange(0, 100)
@@ -1748,10 +1773,14 @@ class MainWindow(QMainWindow):
             self._refresh_event_row(event)
 
     def _record_status(self, message: str) -> None:
+        # The status log is authoritative: every worker line is recorded, and
+        # an Overlay presentation failure is a run failure, not a skip.
         self._log(message)
-        if "Overlay rendering failed" in message:
-            # Overlays are optional: the native/video output is still usable.
-            self.connection_status.setText("Overlays skipped • native video preserved")
+        if (
+            "Overlay presentation failed" in message
+            or "Overlay rendering failed" in message
+        ):
+            self.connection_status.setText("Recording failed • no Final video")
 
     def _record_error(self, message: str) -> None:
         self._record_failed = True
@@ -1767,24 +1796,39 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _record_done(self, path: str) -> None:
-        self.connection_status.setText("Recording complete")
         self.progress.setValue(100)
-        self._log("Recording finished. Output: " + path)
+        if getattr(self, "_record_output_mode", "overlays") == "native_only":
+            message = f"Native-only (diagnostic) run complete. Combined video: {path}"
+            self.connection_status.setText("Native-only (diagnostic) run complete")
+        else:
+            message = f"Final video created: {path}"
+            self.connection_status.setText("Recording complete • Final video")
+        self._log(message)
         self._finish_activity("record")
         self._open_path(path)
-        QMessageBox.information(self, "Recording finished", f"Output saved to:\n{path}")
+        QMessageBox.information(self, "Recording finished", message)
 
     def _record_cancelled(self, path: str) -> None:
-        self.connection_status.setText("Recording cancelled")
-        self._log("Recording cancelled. Preserved output: " + path)
+        failed_stage = getattr(self, "_record_failed", False)
+        if failed_stage:
+            self.connection_status.setText("Recording failed • no Final video")
+            self._log("Recording stopped with a failed stage. Preserved output: " + path)
+        else:
+            self.connection_status.setText("Recording cancelled")
+            self._log("Recording cancelled. Preserved output: " + path)
         self._finish_activity("record")
         self._open_path(path)
         target = Path(path)
-        if target.is_file():
+        if failed_stage:
+            title = "Recording failed"
+            message = f"A promised output stage failed. Preserved output:\n{path}"
+        elif target.is_file():
+            title = "Recording cancelled"
             message = f"Video saved to:\n{path}"
         else:
+            title = "Recording cancelled"
             message = f"Completed clips were preserved in:\n{path}"
-        QMessageBox.information(self, "Recording cancelled", message)
+        QMessageBox.information(self, title, message)
 
     def _record_thread_finished(self) -> None:
         if self._activity == "record":

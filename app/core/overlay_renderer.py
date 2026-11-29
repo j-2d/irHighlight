@@ -107,7 +107,13 @@ class RenderResult:
     rendered_clips: list[str] = field(default_factory=list)
     final_ok: bool = False
     output: str | None = None
+    # Exact archived Combined-video path after the renderer renamed it. The
+    # recorder uses this instead of guessing which _raw archive is current.
+    combined_output: str | None = None
     error: str = ""
+    # Names of presentation stages that were promised but did not succeed.
+    # A nonempty list always prevents a Final video from being rendered.
+    failed_stages: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,7 +122,9 @@ class RenderResult:
             "rendered_clips": list(self.rendered_clips),
             "final_ok": self.final_ok,
             "output": self.output,
+            "combined_output": self.combined_output,
             "error": self.error,
+            "failed_stages": list(self.failed_stages),
         }
 
 
@@ -145,6 +153,7 @@ class OverlayRenderer:
         self.probe = probe or subprocess.run
         self.ffmpeg: str | None = None
         self.ffmpeg_version = ""
+        self.last_combined_output: Path | None = None
 
     def _log(self, message: str) -> None:
         self.status(message)
@@ -415,11 +424,11 @@ class OverlayRenderer:
             "-vf", filters, "-c:v", "libx264", "-c:a", "aac",
             "-movflags", "+faststart", str(self.output_dir / "preroll.mp4"),
         ]
-        self._log("Rendering the intro title sequence…")
+        self._log("Rendering the Intro title sequence…")
         result = self.run_ffmpeg(command, 900)
         if result is not None and result.returncode == 0 and (self.output_dir / "preroll.mp4").exists():
             return self.output_dir / "preroll.mp4"
-        self._log("Intro rendering failed; continuing without the title sequence.")
+        self._log("Intro rendering failed; a Final video cannot be produced.")
         return None
 
     def render_clip(
@@ -457,20 +466,25 @@ class OverlayRenderer:
         result = self.run_ffmpeg(command, 900)
         if result is not None and result.returncode == 0 and destination.exists():
             return destination
-        self._log(f"Clip {index} {label} failed; the native clip was preserved.")
+        self._log(f"Clip {index} {label} failed; the Native clip was preserved.")
         try:
             destination.unlink(missing_ok=True)
         except OSError:
             pass
-        # An overlay/encode failure must never drop this incident from the
-        # final video. Hand the original clip back for render_all() to use.
-        return source if source.exists() else None
+        # The strict contract has no honest-degradation path: an Overlays
+        # failure must never be presented as a Final video. render_all() marks
+        # the stage failed and leaves the Native clips and Combined video intact.
+        return None
 
     def render_final(
         self, intro: Path | None, rendered: list[Path], raw_output: Path | None
     ) -> Path | None:
         if not rendered:
             return None
+        self.last_combined_output = raw_output
+        combined_label = (
+            str(raw_output) if raw_output is not None else "(no Combined video path recorded)"
+        )
         listing = self._output_path("overlay_concat", ".txt")
         clips = ([intro] if intro is not None and intro.exists() else []) + rendered
         lines = [
@@ -506,7 +520,10 @@ class OverlayRenderer:
             result = self.run_ffmpeg(reencode_command, 1800)
             succeeded = result is not None and result.returncode == 0 and temporary.exists()
         if not succeeded:
-            self._log("Overlay rendering failed; the native clips were preserved.")
+            self._log(
+                "Overlay presentation failed; no Final video was created. "
+                f"The native clips were preserved and the Combined video remains at {combined_label}."
+            )
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
@@ -534,10 +551,10 @@ class OverlayRenderer:
             previous = self._output_path("highlights_raw", target.suffix)
             try:
                 shutil.copy2(target, previous)
-                self._log(f"Preserved the previous highlights.mp4 as {previous.name}.")
+                self._log(f"Preserved the previous Final video as {previous.name}.")
             except OSError as exc:
-                self._log(f"Could not preserve the previous highlights.mp4: {exc}")
-                self._log(f"Preserved the original combined video at {preserved_path()}.")
+                self._log(f"Could not preserve the previous Final video: {exc}")
+                self._log(f"Preserved the original Combined video at {preserved_path()}.")
                 cleanup_temporary()
                 return None
         # Remove the old target and put the rendered video in place before
@@ -547,15 +564,16 @@ class OverlayRenderer:
             if target.exists():
                 target.unlink()
         except OSError as exc:
-            self._log(f"Could not replace the previous highlights.mp4: {exc}")
-            self._log(f"Preserved the original combined video at {preserved_path()}.")
+            self._log(f"Could not replace the previous Final video: {exc}")
+            self._log(f"Preserved the original Combined video at {preserved_path()}.")
             cleanup_temporary()
             return None
         try:
             temporary.replace(target)
         except OSError as exc:
             self._log(f"Could not move the rendered video into place: {exc}")
-            self._log(f"Preserved the original combined video at {preserved_path()}.")
+            self._log(f"Preserved the original Combined video at {preserved_path()}.")
+            cleanup_temporary()
             return None
         # Only now that highlights.mp4 is complete, rename the timestamped raw
         # combine to keep its own _raw copy for this run.
@@ -567,9 +585,10 @@ class OverlayRenderer:
             renamed = self._output_path(raw_output.stem + "_raw", raw_output.suffix)
             try:
                 raw_output.replace(renamed)
-                self._log(f"Preserved the original combined video as {renamed.name}.")
+                self.last_combined_output = renamed
+                self._log(f"Preserved the original Combined video as {renamed.name}.")
             except OSError as exc:
-                self._log(f"Could not rename the original combined video: {exc}")
+                self._log(f"Could not rename the original Combined video: {exc}")
         return target
 
     @staticmethod
@@ -595,14 +614,36 @@ class OverlayRenderer:
         sample_clip: Path | None = None,
     ) -> RenderResult:
         result = RenderResult(attempted=True)
+        combined_label = (
+            str(raw_output) if raw_output is not None else "(no Combined video path recorded)"
+        )
+
+        def report_presentation_failure() -> None:
+            result.error = (
+                "Overlay presentation failed; no Final video was created. "
+                f"The Combined video and Native clips were preserved at {combined_label}."
+            )
+            self._log(result.error)
+
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             geometry = self.preflight(sample_clip or raw_output)
             if geometry is None:
+                result.failed_stages.append("preflight")
                 result.error = "FFmpeg/libass or geometry was unavailable."
+                self._log(
+                    "Overlay presentation failed; no Final video was created. "
+                    f"The Combined video and Native clips were preserved at {combined_label}."
+                )
                 return result
+
+            # An Intro is only promised when the configured length is positive.
+            intro_promised = float(getattr(self.settings, "intro_seconds", 5.0) or 0.0) > 0.0
             intro = self.render_intro(plan, broll_path, geometry)
             result.intro_ok = intro is not None
+            if intro_promised and intro is None:
+                result.failed_stages.append("intro")
+
             rendered: list[Path] = []
             for index, clip in enumerate(plan.clips, 1):
                 incident = self._incident_for_clip(clip, incidents)
@@ -610,22 +651,34 @@ class OverlayRenderer:
                     time=0.0, kind="", description=""
                 ), geometry, index)
                 if output is None:
-                    # Never let an overlay failure silently remove an incident.
-                    source = Path(clip.clip_path)
-                    output = source if source.exists() else None
-                    if output is None:
-                        self._log(f"Clip {index} is missing at {clip.clip_path}; it was skipped.")
-                if output is not None:
-                    rendered.append(output)
-                    result.rendered_clips.append(str(output))
-            result.output = str(path) if (path := self.render_final(intro, rendered, raw_output)) else None
+                    # No honest degradation: an unoverlaid Native clip is never
+                    # folded into the Final video.
+                    result.failed_stages.append(f"clip_{index}")
+                    self._log(
+                        f"Clip {index} Overlays failed; no Final video will be rendered. "
+                        f"The Native clip and Combined video remain at {combined_label}."
+                    )
+                    continue
+                rendered.append(output)
+                result.rendered_clips.append(str(output))
+
+            if result.failed_stages:
+                report_presentation_failure()
+                return result
+
+            # Every promised presentation stage succeeded, so it is safe to
+            # write a Final video. render_final leaves the Combined video and
+            # Native clips untouched if this last stage fails.
+            path = self.render_final(intro, rendered, raw_output)
+            result.output = str(path) if path is not None else None
+            archived = self.last_combined_output or raw_output
+            result.combined_output = str(archived) if archived is not None else None
             result.final_ok = result.output is not None
             if not result.final_ok:
-                result.error = (
-                    "Final overlay video was not written; the native clips and raw combine "
-                    "were preserved (see the status log for the path)."
-                )
+                result.failed_stages.append("final")
+                report_presentation_failure()
         except Exception as exc:
+            result.failed_stages.append("presentation")
             result.error = str(exc)
-            self._log(f"Overlay rendering failed: {exc}")
+            self._log(f"Overlay presentation failed: {exc}")
         return result

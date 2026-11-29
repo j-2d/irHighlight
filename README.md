@@ -11,7 +11,7 @@ Windows desktop app for finding Events worth keeping in an iRacing replay tape a
 - Lets you review, include/exclude, seek to, and configure each Event in a PySide6 GUI, and edit the driver names burned into each Native clip.
 - Seeks by replay frame, applies Camera plans (including the Race start handoff and iRacing's Incident auto-shot camera), and starts/stops native capture through SDK broadcast commands.
 - Optionally records a short B-roll pass and renders an **Overlay** — the Intro, lower-thirds and leaderboard — into a **Final video**.
-- Copies Native clips to the output folder, writes the **Run manifest** at `highlight_manifest.json`, and assembles a **Combined video** with FFmpeg when available. With Overlays enabled it presents the overlaid Final video; without Overlays there is no Final video.
+- Copies Native clips to the output folder, writes the **Run manifest** at `highlight_manifest.json`, and assembles a **Combined video** with FFmpeg when available. A Recording run succeeds only when every promised stage succeeds: when Overlays are promised but cannot render, the run is failed, no Final video is claimed, and the Combined video and Native clips are preserved. Without Overlays the run is the diagnostic Native-only mode: it produces Native clips and a Combined video but no Final video.
 
 ## Language
 
@@ -60,7 +60,7 @@ Every pull request must include a screenshot or GIF in the **Demo** section of `
 - Python 3.11+ (64-bit recommended)
 - iRacing shared-memory telemetry enabled (normally enabled; check `irsdkEnableMem=1` in `Documents\iRacing\app.ini` if connection fails)
 - Optional: [FFmpeg](https://ffmpeg.org/) on `PATH` to assemble a Combined video
-- For a Final video: an FFmpeg build with the `ass` filter (`libass`); without it, a Final video is not rendered, the Native clips and Combined video are kept, and the log explains why
+- For a Final video: an FFmpeg build with the `ass` filter (`libass`). When Overlays are promised but cannot render — for example because FFmpeg or `libass` is missing — the run is failed, no Final video is claimed, and the Combined video and Native clips are preserved; the status log reports the failure.
 
 ## Install
 
@@ -100,7 +100,7 @@ The **Build Windows exe** GitHub Actions workflow has two jobs. `Run tests` runs
 
 The recorder controls replay position, playback, camera selection, and native capture through iRacing's SDK. Avoid changing replay controls while a Recording run is active. **Stop safely** pauses replay playback and ends native capture before the Recording run completes its output.
 
-Before each Native clip the recorder verifies that replay is actually paused, then retries a seek that does not settle, giving every retry a full seek window. A play head that never leaves its previous frame is treated as a dropped seek and retried; a seek still in progress is left to finish instead of being re-sent. If iRacing clamps a seek to a nearby frame after the requested one (for example, at a session boundary), recording continues from that frame and `highlight_manifest.json` records `seek_target_frame`, `seek_actual_frame`, and `seek_inexact`, with matching `camera_seek_*` fields for an inexact camera seek. If a selected Native clip's play head never settles after the retries, the error message names both the target frame and the last observed replay frame. B-roll uses the same pause/seek checks, but a B-roll failure is logged as a status line and the Recording run continues without Intro footage.
+Before each Native clip the recorder verifies that replay is actually paused, then retries a seek that does not settle, giving every retry a full seek window. A play head that never leaves its previous frame is treated as a dropped seek and retried; a seek still in progress is left to finish instead of being re-sent. If iRacing clamps a seek to a nearby frame after the requested one (for example, at a session boundary), recording continues from that frame and `highlight_manifest.json` records `seek_target_frame`, `seek_actual_frame`, and `seek_inexact`, with matching `camera_seek_*` fields for an inexact camera seek. If a selected Native clip's play head never settles after the retries, the error message names both the target frame and the last observed replay frame. B-roll uses the same pause/seek checks, but a B-roll capture failure is best-effort: it is logged as a status line without failing the Recording run, and the Intro stage still succeeds when it renders.
 
 ## Output
 
@@ -108,13 +108,13 @@ The app watches iRacing's configured video output folder (normally `%USERPROFILE
 
 Selected output directory contents (these are literal paths, not domain terms):
 
-- `highlights.mp4`: the Final video the app presents when a Recording run finishes with Overlays. Without overlays there is no Final video; the Combined video keeps its timestamped name instead.
-- `highlights_YYYYMMDD_HHMMSS.mp4` (or iRacing's native extension for a single-Event Recording run): the Combined video assembled from Native clips during the run. After a successful Overlay render it is renamed `<stem>_raw<suffix>` (for example `highlights_YYYYMMDD_HHMMSS_raw.mp4`). If rendering fails it stays at its original path, which is still the path recorded in the Run manifest.
-- `highlights_raw.mp4`: a copy of a *pre-existing* `highlights.mp4` from an earlier run, made before a new Final video replaces it. It is not the Combined video from the current run.
-- `highlight_manifest.json`: the Run manifest — schema version 3, Event frames, settings, Native clip paths, Recording run status, Video title and detected track name, render plan, and per-stage Overlay status. Older Run manifests keep their existing event ids and load with defaults for provenance and replay tape.
+- `highlights.mp4`: the Final video — the overlaid output the app presents when a Recording run finishes. It is written only after every promised Overlay stage succeeds. A failed Overlay presentation stage means no Final video is written and the run is failed; the Combined video and Native clips are preserved. In Native-only mode no Final video is produced.
+- `highlights_YYYYMMDD_HHMMSS.mp4` (or iRacing's native extension for a single-Event Recording run): the Combined video — one video assembled from Native clips from the run. After a successful Overlay render it is retained/renamed with a `_raw` suffix (for example `highlights_YYYYMMDD_HHMMSS_raw.mp4`). If rendering fails it stays at its original path, which is still the path recorded in the Run manifest. Native-only mode still produces a Combined video but no Final video.
+- `highlights_raw.mp4`: a copy of a *pre-existing* `highlights.mp4` from an earlier run, made before a new Final video replaces it. It is not the Combined video from the current run. An Overlay failure before replacement leaves the previous Final video untouched and creates no copy; a late file-system failure after the copy can leave this file behind even though no new Final video was written.
+- `highlight_manifest.json`: the Run manifest — schema version 4. Besides Event frames, settings, Native clip paths, Video title and detected track name, render plan, and per-stage Overlay status, it records `output_mode` (`overlays` or `native_only`), `run_status` (`success`, `failed` or `stopped`), `stages` (`native_clips`, `combined_video`, `presentation`), `combined_output` (the Combined video path) and `final_output` (the overlaid Final video path only). Older Run manifests stay readable with defaults and no invented Final video claim; they keep their existing event ids and load with defaults for provenance and replay tape.
 - `preroll.mp4`: the rendered Intro (a historical filename): B-roll footage when captured, otherwise a plain text title sequence.
 - `*.ass`: UTF-8 subtitle cue files used for the Intro and each overlaid Native clip.
-- `clip_###_*`: Native clip copies for each captured Event. With Overlays enabled these are intentionally retained so an Overlay failure can never drop an Event from the Final video. In Native-only mode they are deleted only after a successful Combined video is created; if FFmpeg is unavailable, `ass`/`libass` is missing, or a Combined video cannot be assembled, the Native clips (and any Combined video that was successfully created) are preserved.
+- `clip_###_*`: Native clip copies for each captured Event. Native clips are retained in every mode — both in Native-only mode and after a successful Combined video is created — and a failed Overlay presentation stage never deletes them. If a promised Overlay stage fails, no Final video is claimed and the run is failed while the Combined video and Native clips are preserved.
 
 ## Camera behavior
 
@@ -124,7 +124,9 @@ By default, the recorder enables iRacing's automatic shot selection (Incident au
 
 Overlays are enabled by default in saved settings. An Overlay is the presentation layer of a Final video: the Intro, lower-thirds and leaderboard. The Intro uses the Video title over the detected track name (detected during **Check iRacing**); each Native clip gets a lower-third from its Event kind and editable **Drivers** cell, plus a top-N leaderboard that refreshes on confirmed lead changes inside that Native clip. **B-roll time offset** shifts the Intro's title/track cues within the Intro; **Cue time offset** shifts the lower-third and leaderboard cues within each Native clip. Both are clamped to the rendered duration. Font family is passed to ASS `Fontname`; an optional fonts folder is passed to FFmpeg via `-fontsdir`. `overlay_width`, `overlay_height` and `overlay_fps` are kept in settings as fallbacks only when neither `ffprobe` nor FFmpeg can read the clip geometry.
 
-The B-roll Intro is recorded in real time with iRacing's own recorder, so its configured length (plus file-flush time) is added to the run before Event capture. Native clips are also re-encoded to burn in the Overlay, so a long selection takes noticeably longer than a Native-only run. Recording/B-roll can be cancelled with **Stop safely**; the Final-video rendering step deliberately finishes (bounded by FFmpeg timeouts) so an existing output is never left half-written.
+The B-roll Intro is recorded in real time with iRacing's own recorder, so its configured length (plus file-flush time) is added to the run before Event capture. B-roll capture is best-effort: a failed B-roll pass is logged as a status line without failing the run, and the Intro stage still succeeds when it renders. Native clips are also re-encoded to burn in the Overlay, so a long selection takes noticeably longer than a Native-only run. Recording/B-roll can be cancelled with **Stop safely**; the Final-video rendering step deliberately finishes (bounded by FFmpeg timeouts) so an existing output is never left half-written.
+
+Under the strict output contract, an Overlay is part of the promised output. If FFmpeg or `libass` is missing, the concat fails, the Intro fails while Intro is enabled, or a clip encode fails, no Final video is written and the run is failed. The Combined video and the relevant Native clips are preserved, and the status log reports the failure; there is no path that claims a Final video after a failed Overlay presentation stage.
 
 ## Settings and safety
 
