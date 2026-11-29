@@ -89,6 +89,16 @@ class DomainDocumentationTests(unittest.TestCase):
             with self.subTest(term=avoided):
                 self.assertNotIn(avoided, prose)
 
+    def test_readme_workflow_describes_controls_and_title_connection_icon(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertIn("controls", folded)
+        self.assertIn("check iracing", folded)
+        self.assertIn("connection icon", folded)
+        self.assertIn("title", folded)
+        self.assertIn("record selected native clips", folded)
+        self.assertIn("stop safely", folded)
+
     def test_agent_docs_reference_the_glossary_and_the_adrs(self):
         agent_docs = _read("AGENTS.md") + _read("docs/agents/domain.md")
         self.assertIn("GLOSSARY.md", agent_docs)

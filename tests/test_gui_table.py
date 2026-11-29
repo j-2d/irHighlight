@@ -9,7 +9,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QTabWidget,
+    QWidget,
+)
 
 from app.core.detector import SURFACE_OFF_TRACK, SURFACE_ON_TRACK
 from app.core.event_identity import make_event_id
@@ -1388,6 +1399,234 @@ class EventTableTests(unittest.TestCase):
         for key in ("offtrack", "near_miss"):
             with self.subTest(key=key):
                 self.assertEqual(defaults[key], loaded.candidate_thresholds[key])
+
+    @staticmethod
+    def _layout_holding(parent, layout_type, widgets):
+        """Find a layout whose direct child widgets include all given widgets."""
+
+        for layout in parent.findChildren(layout_type):
+            children = [layout.itemAt(index).widget() for index in range(layout.count())]
+            if all(widget in children for widget in widgets):
+                return layout
+        return None
+
+    def test_controls_is_first_grid_cell_with_discovery_row_and_action_grid(self):
+        grid_host = self.window.findChild(QWidget, "settingsGrid")
+        self.assertIsNotNone(grid_host)
+        grid = grid_host.layout()
+        self.assertIsInstance(grid, QGridLayout)
+        controls = grid.itemAtPosition(0, 0).widget()
+        self.assertEqual("controlsSection", controls.objectName())
+        self.assertEqual("Controls", controls.title())
+        self.assertEqual("Recording settings", grid.itemAtPosition(0, 1).widget().title())
+        self.assertEqual("Sessions to scan", grid.itemAtPosition(1, 0).widget().title())
+        self.assertIs(self.window.race_start_section, grid.itemAtPosition(1, 1).widget())
+        self.assertEqual("Candidate thresholds", grid.itemAtPosition(2, 0).widget().title())
+        self.assertIs(self.window.overlay_section, grid.itemAtPosition(2, 1).widget())
+
+        discovery = self._layout_holding(
+            controls,
+            QHBoxLayout,
+            (self.window.preflight_btn, self.window.scan_btn, self.window.hints_btn),
+        )
+        self.assertIsNotNone(discovery)
+        row = [discovery.itemAt(index).widget() for index in range(discovery.count())]
+        self.assertLess(row.index(self.window.preflight_btn), row.index(self.window.scan_btn))
+        self.assertLess(row.index(self.window.scan_btn), row.index(self.window.hints_btn))
+
+        action_host = self.window.findChild(QWidget, "actionGrid")
+        self.assertIsNotNone(action_host)
+        self.assertIs(action_host.parent(), controls)
+        actions = action_host.layout()
+        self.assertIsInstance(actions, QGridLayout)
+        self.assertIs(self.window.jump_btn, actions.itemAtPosition(0, 0).widget())
+        self.assertIs(self.window.record_btn, actions.itemAtPosition(0, 1).widget())
+        self.assertIs(self.window.stop_btn, actions.itemAtPosition(1, 0).widget())
+        # Stop safely occupies both action columns.
+        self.assertIs(self.window.stop_btn, actions.itemAtPosition(1, 1).widget())
+        # The old bottom action row and the visible session note are gone.
+        self.assertIsNone(
+            self._layout_holding(
+                self.window.centralWidget(),
+                QHBoxLayout,
+                (self.window.jump_btn, self.window.stop_btn),
+            )
+        )
+        self.assertFalse(
+            any(
+                "The recorder connects to the live iRacing session" in label.text()
+                for label in self.window.findChildren(QLabel)
+            )
+        )
+        self.assertFalse(
+            any(
+                isinstance(box, QGroupBox) and box.title() == "iRacing session"
+                for box in self.window.findChildren(QGroupBox)
+            )
+        )
+
+    def test_action_gating_follows_connection_selection_and_included_events(self):
+        window = self.window
+        self.assertTrue(window.preflight_btn.isEnabled())
+        for button in (
+            window.scan_btn, window.hints_btn, window.jump_btn,
+            window.record_btn, window.stop_btn,
+        ):
+            with self.subTest(button=button.text()):
+                self.assertFalse(button.isEnabled())
+
+        window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [{"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}],
+        })
+        self.assertTrue(window.scan_btn.isEnabled())
+        self.assertTrue(window.hints_btn.isEnabled())
+        self.assertFalse(window.jump_btn.isEnabled())  # no selected Event
+        self.assertFalse(window.record_btn.isEnabled())  # no Events yet
+
+        window._add_event(self._marker(session_num=2, include=False))
+        self.assertFalse(window.record_btn.isEnabled())
+        checkbox = window.table.cellWidget(0, 0)
+        self.assertFalse(checkbox.isChecked())
+        checkbox.setChecked(True)
+        self.assertTrue(window.record_btn.isEnabled())
+
+        window.table.selectRow(0)
+        self.assertTrue(window.jump_btn.isEnabled())
+        checkbox.setChecked(False)
+        self.assertFalse(window.record_btn.isEnabled())
+
+    def test_stop_safely_is_enabled_only_during_a_recording_run(self):
+        window = self.window
+        self.assertFalse(window.stop_btn.isEnabled())
+        for activity in ("preflight", "official", "hints", "jump", "race_start"):
+            with self.subTest(activity=activity):
+                window._begin_activity(activity)
+                try:
+                    self.assertFalse(window.stop_btn.isEnabled())
+                    self.assertTrue(window.pre.isEnabled())
+                finally:
+                    window._finish_activity(activity)
+
+        window._begin_activity("record")
+        try:
+            self.assertTrue(window.stop_btn.isEnabled())
+            self.assertFalse(window.pre.isEnabled())
+        finally:
+            window._finish_activity("record")
+        self.assertFalse(window.stop_btn.isEnabled())
+        self.assertTrue(window.pre.isEnabled())
+
+    def test_title_row_connection_icon_is_the_only_visible_status_indicator(self):
+        window = self.window
+        title_host = window.findChild(QWidget, "titleRow")
+        self.assertIsNotNone(title_host)
+        title_layout = title_host.layout()
+        self.assertIsInstance(title_layout, QHBoxLayout)
+        widgets = [
+            title_layout.itemAt(index).widget()
+            for index in range(title_layout.count())
+        ]
+        widgets = [widget for widget in widgets if widget is not None]
+        self.assertEqual("title", widgets[0].objectName())
+        self.assertEqual("irHighlights", widgets[0].text())
+        self.assertIs(window.connection_icon, widgets[-1])
+        self.assertEqual("connectionIcon", window.connection_icon.objectName())
+        self.assertGreater(
+            widgets.index(window.connection_icon), widgets.index(widgets[0])
+        )
+
+        glyph = window.connection_icon.text().strip()
+        self.assertTrue(glyph)
+        self.assertLessEqual(len(glyph), 2)
+        self.assertIn("not connected", window.connection_icon.toolTip().casefold())
+        self.assertIn("check iRacing", window.connection_icon.toolTip())
+        self.assertIn("connection status", window.connection_icon.accessibleName().casefold())
+        self.assertIn("not connected", window.connection_icon.accessibleName().casefold())
+
+        status = window.findChild(QLabel, "connectionStatus")
+        self.assertIs(status, window.connection_status)
+        self.assertTrue(status.isHidden())
+        self.assertIn("Check iRacing", status.text())
+
+        window.connection_status.setText("Checking iRacing…")
+        self.assertEqual("Checking iRacing…", status.text())
+        self.assertNotEqual(glyph, window.connection_icon.text())
+        self.assertIn("checking", window.connection_icon.accessibleName().casefold())
+        self.assertIn("Checking iRacing", window.connection_icon.toolTip())
+
+        window.connection_status.setText("iRacing connected • replay loaded")
+        self.assertIn("iRacing connected", window.connection_icon.toolTip())
+        self.assertEqual("●", window.connection_icon.text())
+
+        with patch.object(main_window_module.QMessageBox, "warning"):
+            window._preflight_error("SDK unavailable")
+        self.assertIn("unavailable", window.connection_icon.toolTip().casefold())
+        self.assertIn("unavailable", window.connection_icon.accessibleName().casefold())
+        self.assertNotEqual("●", window.connection_icon.text())
+
+        visible_status_labels = [
+            label for label in window.findChildren(QLabel)
+            if label.text() == status.text() and not label.isHidden()
+        ]
+        self.assertEqual([], visible_status_labels)
+        controls = window.findChild(QWidget, "controlsSection")
+        self.assertFalse(
+            any(
+                "Check iRacing before discovery" in label.text()
+                for label in controls.findChildren(QLabel) if not label.isHidden()
+            )
+        )
+
+    def test_layout_constraints_keep_table_log_and_native_note_intact(self):
+        window = self.window
+        self.assertIsNone(window.findChild(QTabWidget))
+        self.assertIsNone(window.findChild(QScrollArea))
+        grid_host = window.findChild(QWidget, "settingsGrid")
+        self.assertEqual(2, grid_host.layout().columnCount())
+        self.assertEqual(220, window.table.minimumHeight())
+        self.assertEqual(90, window.log.minimumHeight())
+        self.assertEqual(150, window.log.maximumHeight())
+        self.assertEqual(
+            QHeaderView.ResizeMode.Stretch,
+            window.table.horizontalHeader().sectionResizeMode(7),
+        )
+        headers = [
+            window.table.horizontalHeaderItem(column).text()
+            for column in range(window.table.columnCount())
+        ]
+        self.assertEqual("Evidence", headers[7])
+
+        note = window.findChild(QLabel, "nativeOnlyNote")
+        self.assertFalse(note.isHidden())
+        self.assertIs(window.centralWidget(), note.parent())
+        self.assertNotIn(note, window.overlay_section.findChildren(QLabel))
+        self.assertEqual(
+            "Native-only mode (diagnostic): produces Native clips and a Combined video "
+            "with no Final video.",
+            note.text(),
+        )
+
+        filters = [
+            box for box in window.findChildren(QGroupBox)
+            if box.title().startswith("Event sources")
+        ]
+        self.assertEqual(1, len(filters))
+        root_layout = window.centralWidget().layout()
+        root_widgets = [
+            root_layout.itemAt(index).widget() for index in range(root_layout.count())
+        ]
+        for before, after in (
+            (grid_host, note),
+            (note, filters[0]),
+            (filters[0], window.table),
+            (window.table, window.progress),
+            (window.progress, window.log),
+        ):
+            with self.subTest(before=before.objectName(), after=after.objectName()):
+                self.assertLess(root_widgets.index(before), root_widgets.index(after))
 
 
 if __name__ == "__main__":
