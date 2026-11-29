@@ -37,6 +37,10 @@ class WorkflowGateTests(unittest.TestCase):
         self.assertIn("build", jobs)
         self.assertEqual("test", jobs["build"]["needs"])
 
+    def test_build_job_runs_only_on_push(self):
+        jobs = self.workflow["jobs"]
+        self.assertEqual("github.event_name == 'push'", jobs["build"]["if"])
+
 
 if __name__ == "__main__":
     unittest.main()

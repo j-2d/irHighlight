@@ -35,7 +35,7 @@ GitHub shares one number space across issues and PRs, so a bare `#42` may be eit
 - `main` is PR-only: open a PR; do not push directly to `main`.
 - Every PR to `main` must have the `Run tests` check green. That is the `test` job in `.github/workflows/build-exe.yml`, running `python -m unittest discover -s tests`; the build job runs only on pushes to `main` after it passes.
 - After the gating PR merges, the owner flips the repository public and enables branch protection on `main`: require a PR, require the `Run tests` status check, and require branches to be up to date before merging. No review approval is required, and enforcement applies to admins. See [ADR 0005](../adr/0005-public-repo-required-checks.md).
-- `tests/test_ci_gate.py` fails if the PR trigger, the check name, or the build job's dependency on `test` is removed, so the gate cannot silently disappear.
+- `tests/test_ci_gate.py` fails if the PR trigger, the check name, the build job's push-only condition, or its dependency on `test` is removed. Branch protection is configured by the owner after merge, so that part is not covered by this test.
 
 ## When a skill says "publish to the issue tracker"
 
