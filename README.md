@@ -80,7 +80,7 @@ The **Build Windows exe** GitHub Actions workflow runs the tests and builds the 
 3. Click **Find official incidents** to collect iRacing's replay incident markers.
 4. Optionally click **Add race start event**. Use **Mark race start** / **Mark first corner** for manual overrides, or leave auto-detect enabled for a heuristic race-start/first-corner pass.
 5. Review the event table. Optionally click **Find optional telemetry hints** for more candidates.
-6. Adjust pre-roll, post-roll, output folder, native video folder, and camera settings. For race-start clips, set the far camera group/index.
+6. Adjust pre-roll, post-roll, output folder, native video folder, and camera settings. For race-start clips, set the far camera group/index. Changes are saved immediately; there is no separate save step.
 7. In **Overlay**, set the event name (the detected track name is used when blank), intro length, B-roll camera/length, leaderboard rows, and font family/folder. Edit the **Drivers** cell of any event to add comma-separated names for its lower-third.
 8. Select desired events and click **Record selected native highlights**.
 
@@ -114,6 +114,8 @@ The B-roll intro is recorded in real time with iRacing's own recorder, so its co
 
 ## Settings and safety
 
-Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory.
+Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory. Every change is persisted immediately as you make it, with no separate save step or button. The output folder is one of these saved settings, so it is not requested again on each Recording run. Settings files from earlier versions load with defaults for any newly introduced fields.
+
+While a Recording run is active, the settings controls are disabled and become available again when the run ends, so a run cannot be changed mid-flight.
 
 This tool sends commands only to iRacing through its supported broadcast interface. It does not use keyboard automation for replay playback or video capture. Still, native capture can consume significant disk, CPU, and GPU resources; test a short replay first.
