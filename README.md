@@ -33,7 +33,7 @@ The Event table lists Replay markers and optional telemetry Candidates; select t
 
 ![irHighlights review window](docs/media/review-window.png)
 
-Each Event shows the replay frame, time, driver, Event kind, the Severity shown for Candidates, evidence, and recording status.
+Each Event shows the replay frame, time, driver, Event kind, Provenance, Severity, evidence, and recording status. Provenance says where the Event came from; Severity appears only for Candidates — Replay markers and Race starts carry provenance alone.
 
 ![Event review table](docs/media/event-review.png)
 
@@ -111,7 +111,7 @@ Selected output directory contents (these are literal paths, not domain terms):
 - `highlights.mp4`: the Final video the app presents when a Recording run finishes with Overlays. Without overlays there is no Final video; the Combined video keeps its timestamped name instead.
 - `highlights_YYYYMMDD_HHMMSS.mp4` (or iRacing's native extension for a single-Event Recording run): the Combined video assembled from Native clips during the run. After a successful Overlay render it is renamed `<stem>_raw<suffix>` (for example `highlights_YYYYMMDD_HHMMSS_raw.mp4`). If rendering fails it stays at its original path, which is still the path recorded in the Run manifest.
 - `highlights_raw.mp4`: a copy of a *pre-existing* `highlights.mp4` from an earlier run, made before a new Final video replaces it. It is not the Combined video from the current run.
-- `highlight_manifest.json`: the Run manifest — schema version, Event frames, settings, Native clip paths, Recording run status, Video title and detected track name, render plan, and per-stage Overlay status. Older Run manifests remain readable.
+- `highlight_manifest.json`: the Run manifest — schema version 3, Event frames, settings, Native clip paths, Recording run status, Video title and detected track name, render plan, and per-stage Overlay status. Older Run manifests keep their existing event ids and load with defaults for provenance and replay tape.
 - `preroll.mp4`: the rendered Intro (a historical filename): B-roll footage when captured, otherwise a plain text title sequence.
 - `*.ass`: UTF-8 subtitle cue files used for the Intro and each overlaid Native clip.
 - `clip_###_*`: Native clip copies for each captured Event. With Overlays enabled these are intentionally retained so an Overlay failure can never drop an Event from the Final video. In Native-only mode they are deleted only after a successful Combined video is created; if FFmpeg is unavailable, `ass`/`libass` is missing, or a Combined video cannot be assembled, the Native clips (and any Combined video that was successfully created) are preserved.

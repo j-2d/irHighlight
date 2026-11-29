@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import time
 from collections.abc import Callable
@@ -8,6 +10,11 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from .event_identity import (
+    PROVENANCE_REPLAY_MARKER,
+    SESSION_TAPE_ID,
+    make_event_id,
+)
 from .ffmpeg import find_ffmpeg
 from .models import Incident, ReplayState, TelemetrySample
 from .settings import default_video_dir, legacy_video_dir, same_path
@@ -123,6 +130,52 @@ class IRacingGateway:
         except (TypeError, ValueError):
             return default
 
+    def replay_tape_id(self) -> str:
+        """Best-effort fingerprint of the replay tape iRacing has loaded.
+
+        pyirsdk exposes no tape id (no filename, path or id); ReplayFrameNum
+        plus ReplayFrameNumEnd is a derived tape length, not a unique identity.
+        This hashes observable tape metadata and is NOT a replay-file id. It
+        deliberately reads the SDK vars directly rather than calling
+        replay_state(), which calls this method.
+        """
+
+        try:
+            frame = self._as_int(self.value("ReplayFrameNum", 0))
+            frame_end = self._as_int(self.value("ReplayFrameNumEnd", 0))
+        except Exception:
+            frame, frame_end = 0, 0
+        total_frames = max(0, frame + frame_end)
+
+        track_name = ""
+        try:
+            track_name = str(self.track_info().get("track_name") or "").strip()
+        except Exception:
+            pass
+        labels: list[str] = []
+        try:
+            for option in self.session_options() or []:
+                if isinstance(option, dict):
+                    label = str(option.get("label") or "").strip()
+                    if label:
+                        labels.append(label)
+        except Exception:
+            pass
+
+        if not track_name and not labels and total_frames <= 0:
+            return SESSION_TAPE_ID
+        payload = json.dumps(
+            {
+                "track_name": track_name,
+                "session_labels": sorted(labels),
+                "total_frames": total_frames,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
     def replay_state(self) -> ReplayState:
         is_playing = bool(self.value("IsReplayPlaying", False))
         # IsReplayPlaying can report true while the replay is effectively paused
@@ -141,6 +194,7 @@ class IRacingGateway:
             session_num=self._as_int(self.value("ReplaySessionNum", 0)),
             is_playing=is_playing,
             camera_car_idx=self._as_int(self.value("CamCarIdx", -1), -1),
+            tape_id=self.replay_tape_id(),
         )
 
     def vidcap_enabled(self) -> bool:
@@ -451,6 +505,7 @@ class IRacingGateway:
             car_lap_dist_pct=lap_pct,
             replay_session_num=state.session_num,
             is_replay_playing=state.is_playing,
+            replay_tape_id=state.tape_id,
         )
 
     def _constant(self, enum_name: str, value_name: str, fallback: int) -> int:
@@ -1197,19 +1252,22 @@ class OfficialIncidentScanner(QThread):
                 except (TypeError, ValueError):
                     camera_car_idx = -1
                 car_idx = camera_car_idx if camera_car_idx >= 0 else None
+                kind = "Replay incident marker"
                 event = Incident(
                     time=state.session_time,
                     frame=state.frame,
                     session_num=state.session_num,
                     car_idx=car_idx,
                     driver_name=(driver_name(car_idx, driver_names) if car_idx is not None else ""),
-                    kind="Replay incident marker",
-                    severity="Official",
+                    kind=kind,
                     description=(
                         f"iRacing replay incident marker at frame {state.frame:,}. "
                         "Review the clip to determine the incident type."
                     ),
                     source="iRacing replay marker",
+                    provenance=PROVENANCE_REPLAY_MARKER,
+                    replay_tape_id=original_state.tape_id,
+                    event_id=make_event_id(original_state.tape_id, state.frame, kind),
                 )
                 pending.append(event)
 

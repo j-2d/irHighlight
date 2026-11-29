@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -644,6 +645,38 @@ class OfficialIncidentScannerTests(unittest.TestCase):
             event.source == "iRacing replay marker" for event in signals.incident_found
         ))
         self.assertEqual(900, gateway.frame)
+
+    def test_markers_carry_provenance_only_and_keep_ids_across_rescans(self):
+        class TapeGateway(FakeGateway):
+            def __init__(self, tape_id):
+                super().__init__()
+                self.tape_id = tape_id
+
+            def replay_state(self) -> ReplayState:
+                return replace(super().replay_state(), tape_id=self.tape_id)
+
+        def scan(tape_id):
+            gateway = TapeGateway(tape_id)
+            scanner = OfficialIncidentScanner(
+                gateway_factory=lambda: gateway, no_progress_timeout=0.2
+            )
+            signals = connect_scanner(scanner)
+            scanner.run()
+            self.assertEqual([], signals.error)
+            return signals.incident_found
+
+        events = scan("tape-alpha")
+        self.assertEqual([600, 1_200, 1_800], [event.frame for event in events])
+        for event in events:
+            self.assertEqual("Replay marker", event.provenance)
+            self.assertIsNone(event.severity)
+            self.assertNotIn("severity", event.to_dict())
+            self.assertEqual("tape-alpha", event.replay_tape_id)
+
+        same_tape = scan("tape-alpha")
+        other_tape = scan("tape-beta")
+        self.assertEqual([e.event_id for e in events], [e.event_id for e in same_tape])
+        self.assertNotEqual([e.event_id for e in events], [e.event_id for e in other_tape])
 
 
 class NativeRecorderTests(unittest.TestCase):
@@ -1735,7 +1768,7 @@ class OverlayRecorderTests(unittest.TestCase):
                 recorder.run()
 
             manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(2, manifest["schema_version"])
+            self.assertEqual(3, manifest["schema_version"])
             self.assertEqual("Road America - Full Course", manifest["track_name"])
             self.assertEqual("Summer Cup", manifest["event_name"])
             self.assertIsNone(manifest["broll_clip"])

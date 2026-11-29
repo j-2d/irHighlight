@@ -607,7 +607,7 @@ class OverlayRenderer:
             for index, clip in enumerate(plan.clips, 1):
                 incident = self._incident_for_clip(clip, incidents)
                 output = self.render_clip(clip, incident or Incident(
-                    time=0.0, kind="", severity="", description=""
+                    time=0.0, kind="", description=""
                 ), geometry, index)
                 if output is None:
                     # Never let an overlay failure silently remove an incident.

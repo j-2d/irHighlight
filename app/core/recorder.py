@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from PySide6.QtCore import QThread, Signal
 
 from .ffmpeg import find_ffmpeg
+from .manifest import CURRENT_SCHEMA_VERSION
 from .models import ClipOverlay, Incident, RenderPlan, ReplayState
 from .overlay_renderer import OverlayRenderer
 from .sdk_client import (
@@ -998,7 +999,7 @@ class NativeRecorder(QThread):
 
     def _write_manifest(self, final_output: Path | None = None) -> Path:
         manifest = {
-            "schema_version": 2,
+            "schema_version": CURRENT_SCHEMA_VERSION,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "cancelled": self.was_cancelled,
             "pre_roll_seconds": self.pre_roll,

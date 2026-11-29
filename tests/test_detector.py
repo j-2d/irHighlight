@@ -1,6 +1,7 @@
 import unittest
 
 from app.core.detector import IncidentDetector, SURFACE_OFF_TRACK, SURFACE_ON_TRACK
+from app.core.event_identity import PROVENANCE_CANDIDATE
 from app.core.models import TelemetrySample
 
 
@@ -135,6 +136,7 @@ class IncidentDetectorTests(unittest.TestCase):
 
                 self.assertEqual(1, len(events))
                 self.assertEqual(kind, events[0].kind)
+                self.assertEqual(PROVENANCE_CANDIDATE, events[0].provenance)
                 self.assertEqual(severity, events[0].severity)
                 self.assertEqual("Telemetry heuristic", events[0].source)
                 self.assertEqual(3, events[0].car_idx)
@@ -211,6 +213,52 @@ class IncidentDetectorTests(unittest.TestCase):
             [event.kind for event in events],
         )
         self.assertEqual([3, 0, 3, 3, 0], [event.car_idx for event in events])
+
+    def test_rediscovery_on_same_tape_frame_and_kind_keeps_the_event_id(self):
+        def discover(tape_id):
+            detector = IncidentDetector()
+            detector.feed(sample(replay_tape_id=tape_id))
+            return detector.feed(sample(
+                replay_time=11.0, frame=660, player_incidents=2,
+                replay_tape_id=tape_id,
+            ))[0]
+
+        first = discover("tape-a")
+        repeat = discover("tape-a")
+        other_tape = discover("tape-b")
+
+        self.assertEqual(PROVENANCE_CANDIDATE, first.provenance)
+        self.assertEqual("High", first.severity)
+        self.assertEqual("tape-a", first.replay_tape_id)
+        self.assertEqual(first.event_id, repeat.event_id)
+        self.assertNotEqual(first.event_id, other_tape.event_id)
+
+    def test_two_cars_off_track_on_one_frame_get_distinct_ids_and_both_are_kept(self):
+        def feed_tape(detector):
+            detector.feed(sample(replay_tape_id="tape-a"))
+            return detector.feed(sample(
+                replay_time=11.0,
+                frame=660,
+                replay_tape_id="tape-a",
+                car_track_surfaces=[
+                    SURFACE_OFF_TRACK, SURFACE_OFF_TRACK,
+                    SURFACE_ON_TRACK, SURFACE_ON_TRACK,
+                ],
+            ))
+
+        events = feed_tape(IncidentDetector())
+        off_track = [event for event in events if event.kind == "Off-track"]
+
+        self.assertEqual(2, len(events))
+        self.assertEqual([0, 1], [event.car_idx for event in off_track])
+        self.assertEqual(2, len({event.event_id for event in off_track}))
+
+        repeat = [event for event in feed_tape(IncidentDetector())
+                  if event.kind == "Off-track"]
+        self.assertEqual(
+            {event.event_id for event in off_track},
+            {event.event_id for event in repeat},
+        )
 
 
 if __name__ == "__main__":

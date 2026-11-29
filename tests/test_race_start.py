@@ -1,5 +1,6 @@
 ﻿import unittest
 
+from app.core.event_identity import PROVENANCE_RACE_START
 from app.core.models import TelemetrySample
 from app.core.race_start import ManualRaceCorner, ManualRaceStart, build_race_start_incident, detect_first_corner, detect_race_start
 
@@ -63,12 +64,41 @@ class RaceStartDetectionTests(unittest.TestCase):
             camera_group=4,
             camera_index=0,
             handoff="incident_auto_shot",
+            replay_tape_id="tape-a",
         )
         self.assertEqual("Race start", incident.kind)
         self.assertEqual("Race start detector", incident.source)
         self.assertEqual(100, incident.frame)
         self.assertEqual(4, incident.metadata["camera_plan"]["start_camera"]["group"])
         self.assertEqual(220, incident.metadata["camera_plan"]["handoff_trigger"]["frame"])
+        self.assertEqual(PROVENANCE_RACE_START, incident.provenance)
+        self.assertIsNone(incident.severity)
+        self.assertNotIn("severity", incident.to_dict())
+        self.assertEqual("tape-a", incident.replay_tape_id)
+
+        repeat = build_race_start_incident(
+            start={"frame": 100, "session_num": 2, "session_time": 10.0, "basis": "manual"},
+            corner={"frame": 220, "basis": "manual_frame", "confidence": 1.0},
+            pre_roll=12.0,
+            post_roll=8.0,
+            camera_group=4,
+            camera_index=0,
+            handoff="incident_auto_shot",
+            replay_tape_id="tape-a",
+        )
+        self.assertEqual(incident.event_id, repeat.event_id)
+
+        other_tape = build_race_start_incident(
+            start={"frame": 100, "session_num": 2, "session_time": 10.0, "basis": "manual"},
+            corner=None,
+            pre_roll=12.0,
+            post_roll=8.0,
+            camera_group=1,
+            camera_index=0,
+            handoff="incident_auto_shot",
+            replay_tape_id="tape-b",
+        )
+        self.assertNotEqual(incident.event_id, other_tape.event_id)
 
 
 if __name__ == "__main__":
