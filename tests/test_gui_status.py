@@ -7,6 +7,14 @@ from unittest.mock import patch
 from PySide6.QtCore import QUrl
 
 from app.core.models import Incident
+from app.core.replay_marker_scan import (
+    STOP_CANCELLED,
+    STOP_END_OF_TAPE,
+    STOP_ERROR,
+    STOP_FALLBACK_STOP,
+    STOP_LIMIT_REACHED,
+    ReplayMarkerScanResult,
+)
 from app.core.settings import AppSettings
 from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
@@ -78,6 +86,25 @@ class FakeScanner:
 
     def start(self):
         self.started = True
+
+
+class FakeReplayMarkerScan:
+    """ReplayMarkerScan double whose signals can be emitted from the test."""
+
+    def __init__(self, *args, **kwargs):
+        self.marker_found = SignalStub()
+        self.completed = SignalStub()
+        self.selected_session_nums = kwargs.get("selected_session_nums")
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+    def isRunning(self):
+        return False
+
+    def stop(self):
+        return None
 
 
 class FakePreflightWorker:
@@ -160,7 +187,8 @@ class CancellableWorker:
 class StubWindow:
     """Exercise MainWindow handlers without creating Qt widgets or settings."""
 
-    _official_scan_error = MainWindow._official_scan_error
+    _race_start_progress = MainWindow._race_start_progress
+    _official_marker_found = MainWindow._official_marker_found
     _official_scan_complete = MainWindow._official_scan_complete
     _hint_scan_error = MainWindow._hint_scan_error
     _hint_scan_finished = MainWindow._hint_scan_finished
@@ -225,7 +253,7 @@ class StubWindow:
         self.race_start_scanner = None
         self.jump_worker = None
         self.recorder = None
-        self._official_scan_failed = False
+        self._official_markers_accepted = 0
         self._hint_scan_failed = False
         self._current_settings = AppSettings()
         self._driver_names = {}
@@ -264,9 +292,6 @@ class StubWindow:
     def _add_event(self, event):
         self.incidents.append(event)
 
-    def _official_progress(self, count, limit):
-        return None
-
     def _selected_event(self):
         return self.selected_event
 
@@ -281,59 +306,98 @@ class ErrorDialogWindow(StubWindow):
 
 
 class ScanStatusTests(unittest.TestCase):
+    def test_race_start_progress_logs_sample_count_not_replay_markers(self):
+        window = StubWindow()
+        window._race_start_progress(3, 10)
+
+        self.assertEqual(["Collected 3 Race start sample(s)…"], window.logs)
+
     @staticmethod
     def _event():
         return Incident(time=1.0, kind="Replay incident marker", severity="Official",
                         description="marker", frame=60, source="iRacing replay marker")
 
-    def test_cancelled_official_scan_reports_cancelled_not_ready(self):
+    def test_marker_found_adds_events_and_logs_accepted_progress(self):
         window = StubWindow()
-        window._official_scan_complete(([self._event()], True))
+        first, second = self._event(), self._event()
+
+        window._official_marker_found(first)
+        window._official_marker_found(second)
+
+        self.assertEqual([first, second], window.incidents)
+        self.assertEqual(
+            ["Found 1 replay marker(s)…", "Found 2 replay marker(s)…"], window.logs
+        )
+        self.assertEqual(2, window._official_markers_accepted)
+        self.assertEqual([], window.progress.values)
+
+    def test_cancelled_official_scan_keeps_events_already_added(self):
+        window = StubWindow()
+        window._official_marker_found(self._event())
+        window._official_scan_complete(ReplayMarkerScanResult(STOP_CANCELLED, (1,)))
 
         self.assertEqual("Scan cancelled", window.connection_status.text)
         self.assertEqual(1, len(window.incidents))
         self.assertTrue(any("cancelled" in line.lower() for line in window.logs))
         self.assertFalse(any("Replay markers ready" == line for line in [window.connection_status.text]))
+        self.assertEqual([100], window.progress.values)
 
-    def test_failed_official_scan_does_not_report_success(self):
+    def test_error_result_reports_the_scan_detail_and_not_success(self):
         window = StubWindow()
-        window._official_scan_error("SDK unavailable")
-        window._official_scan_complete([self._event()])
+        window._official_scan_complete(
+            ReplayMarkerScanResult(STOP_ERROR, (), "SDK unavailable")
+        )
 
         self.assertEqual("Replay marker scan failed", window.connection_status.text)
+        self.assertEqual(["SDK unavailable"], window.errors)
         self.assertEqual([], window.incidents)
         self.assertFalse(any("Replay marker scan complete" in line for line in window.logs))
-        self.assertFalse(any("Found 0 event" in line for line in window.logs))
         self.assertEqual(["official"], window.finished)
 
     def test_successful_official_scan_still_reports_found_count(self):
+        for stop_reason in (STOP_END_OF_TAPE, STOP_FALLBACK_STOP):
+            with self.subTest(stop_reason=stop_reason):
+                window = StubWindow()
+                window._official_marker_found(self._event())
+                window._official_scan_complete(ReplayMarkerScanResult(stop_reason, (1,)))
+
+                self.assertEqual("Replay markers ready", window.connection_status.text)
+                self.assertEqual(1, len(window.incidents))
+                self.assertTrue(any("Found 1 event(s)" in line for line in window.logs))
+
+    def test_limit_reached_status_comes_from_the_stop_reason(self):
         window = StubWindow()
-        window._official_scan_complete([self._event()])
+        window._official_scan_complete(ReplayMarkerScanResult(STOP_LIMIT_REACHED, (1,)))
 
-        self.assertEqual("Replay markers ready", window.connection_status.text)
-        self.assertEqual(1, len(window.incidents))
-        self.assertTrue(any("Found 1 event(s)" in line for line in window.logs))
+        self.assertEqual("Replay marker limit reached", window.connection_status.text)
+        self.assertEqual([], window.incidents)
+        self.assertEqual(["official"], window.finished)
 
-    def test_official_scan_start_clears_previous_failure(self):
+    def test_official_scan_start_wires_the_replay_marker_scan_seam(self):
         window = StubWindow()
         window._iracing_ready = True
-        window._official_scan_error("SDK unavailable")
+        window._official_markers_accepted = 7
         scanners = []
 
         def scanner_factory(*args, **kwargs):
-            scanner = FakeScanner(*args, **kwargs)
+            scanner = FakeReplayMarkerScan(*args, **kwargs)
             scanners.append(scanner)
             return scanner
 
-        with patch.object(main_window_module, "OfficialIncidentScanner", scanner_factory):
+        with patch.object(main_window_module, "ReplayMarkerScan", scanner_factory):
             window._start_official_scan()
 
-        self.assertFalse(window._official_scan_failed)
+        self.assertEqual(0, window._official_markers_accepted)
         self.assertEqual("Finding replay markers…", window.connection_status.text)
         self.assertEqual(["official"], window.activities)
         self.assertEqual(1, len(scanners))
         self.assertTrue(scanners[0].started)
         self.assertIsNone(scanners[0].selected_session_nums)
+        self.assertEqual(1, len(scanners[0].marker_found.slots))
+        self.assertEqual(1, len(scanners[0].completed.slots))
+        for obsolete in ("status", "incident_found", "progress", "error", "scan_complete"):
+            with self.subTest(signal=obsolete):
+                self.assertFalse(hasattr(scanners[0], obsolete))
 
     def test_failed_hint_scan_does_not_report_success(self):
         window = StubWindow()

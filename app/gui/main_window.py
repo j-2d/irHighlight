@@ -36,9 +36,17 @@ from app.core.detector import IncidentDetector
 from app.core.event_identity import provenance_label
 from app.core.models import Incident, replay_order_key
 from app.core.recorder import NativeRecorder
+from app.core.replay_marker_scan import (
+    ReplayMarkerScan,
+    ReplayMarkerScanResult,
+    STOP_CANCELLED,
+    STOP_END_OF_TAPE,
+    STOP_ERROR,
+    STOP_FALLBACK_STOP,
+    STOP_LIMIT_REACHED,
+)
 from app.core.sdk_client import (
     IRacingGateway,
-    OfficialIncidentScanner,
     PreflightWorker,
     ReplayJumpWorker,
     TelemetryHintScanner,
@@ -56,6 +64,15 @@ from app.core.settings import (
 HINT_SCAN_PLAYBACK_SPEED = 16
 CAMERA_GROUP_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
 EXCLUDED_TEXT_HEX = "#6b7280"
+
+# The GUI owns its status wording; the scan owns only the canonical stop reason.
+_OFFICIAL_SCAN_STATUS = {
+    STOP_END_OF_TAPE: "Replay markers ready",
+    STOP_FALLBACK_STOP: "Replay markers ready",
+    STOP_LIMIT_REACHED: "Replay marker limit reached",
+    STOP_CANCELLED: "Scan cancelled",
+    STOP_ERROR: "Replay marker scan failed",
+}
 
 
 class CollapsibleSection(QWidget):
@@ -161,7 +178,7 @@ class MainWindow(QMainWindow):
         # status text never drives the glyph, colour or accessible name.
         self._connection_state = "not_connected"
         self._record_failed = False
-        self._official_scan_failed = False
+        self._official_markers_accepted = 0
         self._hint_scan_failed = False
         self._updating_table = False
         self._driver_names: dict[int, str] = {}
@@ -170,7 +187,7 @@ class MainWindow(QMainWindow):
         self._save_error_reported = False
 
         self.preflight_worker: PreflightWorker | None = None
-        self.scanner: OfficialIncidentScanner | None = None
+        self.scanner: ReplayMarkerScan | None = None
         self.hint_scanner: TelemetryHintScanner | None = None
         self.race_start_scanner: RaceStartScanner | None = None
         self.jump_worker: ReplayJumpWorker | None = None
@@ -1393,12 +1410,15 @@ class MainWindow(QMainWindow):
             handoff="incident_auto_shot",
         )
         self.race_start_scanner.status.connect(self._log)
-        self.race_start_scanner.progress.connect(self._official_progress)
+        self.race_start_scanner.progress.connect(self._race_start_progress)
         self.race_start_scanner.incident_found.connect(self._add_event)
         self.race_start_scanner.error.connect(self._race_start_error)
         self.race_start_scanner.scan_complete.connect(self._race_start_complete)
         self.race_start_scanner.finished_scan.connect(lambda: self._finish_activity("race_start"))
         self.race_start_scanner.start()
+
+    def _race_start_progress(self, count: int, _limit: int) -> None:
+        self._log(f"Collected {count} Race start sample(s)…")
 
     def _race_start_error(self, message: str) -> None:
         self.connection_status.setText("Race start scan failed")
@@ -1508,7 +1528,7 @@ class MainWindow(QMainWindow):
         if selected_sessions is None and self._session_options:
             return
         self._save_settings(announce=False)
-        self._official_scan_failed = False
+        self._official_markers_accepted = 0
         # Marker metadata names only the camera car; the map lets a near-miss's
         # second car be seeded into the editable Drivers cell.
         self._driver_names = _fetch_driver_names(self._log)
@@ -1518,42 +1538,35 @@ class MainWindow(QMainWindow):
         self._log(
             "Scanning for replay markers. iRacing must have this replay loaded and be out of the car."
         )
-        self.scanner = OfficialIncidentScanner(selected_session_nums=selected_sessions)
-        self.scanner.status.connect(self._log)
-        self.scanner.incident_found.connect(self._add_event)
-        self.scanner.progress.connect(self._official_progress)
-        self.scanner.error.connect(self._official_scan_error)
-        self.scanner.scan_complete.connect(self._official_scan_complete)
+        self.scanner = ReplayMarkerScan(selected_session_nums=selected_sessions)
+        self.scanner.marker_found.connect(self._official_marker_found)
+        self.scanner.completed.connect(self._official_scan_complete)
         self.scanner.start()
 
-    def _official_progress(self, count: int, _limit: int) -> None:
-        self._log(f"Found {count} replay marker(s)…")
+    def _official_marker_found(self, event: Incident) -> None:
+        """Add an accepted Replay marker as soon as the scan emits it."""
 
-    def _official_scan_error(self, message: str) -> None:
-        self._official_scan_failed = True
-        self.connection_status.setText("Replay marker scan failed")
-        self._show_error(message)
+        self._official_markers_accepted += 1
+        self._add_event(event)
+        self._log(f"Found {self._official_markers_accepted} replay marker(s)…")
 
-    def _official_scan_complete(self, result: object) -> None:
-        failed = self._official_scan_failed
-        cancelled = False
-        events: object = result
-        if isinstance(result, tuple) and len(result) == 2:
-            events, cancelled = result[0], bool(result[1])
-
-        if isinstance(events, list) and not failed:
-            for event in events:
-                if isinstance(event, Incident):
-                    self._add_event(event)
+    def _official_scan_complete(self, result: ReplayMarkerScanResult) -> None:
+        # Accepted Events were already added on marker_found. This single
+        # completion record reports how the scan stopped and never re-adds one.
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        if cancelled and not failed:
-            self.connection_status.setText("Scan cancelled")
+        stop_reason = result.stop_reason
+        self.connection_status.setText(
+            _OFFICIAL_SCAN_STATUS.get(stop_reason, "Replay marker scan failed")
+        )
+        if stop_reason == STOP_CANCELLED:
+            # Markers accepted before the stop request stay in the review table.
             self._log(
                 f"Replay marker scan cancelled. Kept {len(self.incidents)} event(s) found before stopping."
             )
-        elif not failed:
-            self.connection_status.setText("Replay markers ready")
+        elif stop_reason == STOP_ERROR:
+            self._show_error(result.error or "Replay marker scan failed.")
+        else:
             self._log(
                 f"Replay marker scan complete. Found {len(self.incidents)} event(s); "
                 "review selections before recording."
