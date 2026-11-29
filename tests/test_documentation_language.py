@@ -99,6 +99,17 @@ class DomainDocumentationTests(unittest.TestCase):
         self.assertIn("record selected native clips", folded)
         self.assertIn("stop safely", folded)
 
+    def test_readme_workflow_describes_inline_advanced_options_and_persisted_view_state(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        self.assertIn("advanced options", workflow.casefold())
+        self.assertIn("race start clip", workflow.casefold())
+
+        settings_section = self.readme.split("## Settings and safety", 1)[1]
+        folded = settings_section.casefold()
+        self.assertIn("advanced options", folded)
+        self.assertIn("view state", folded)
+        self.assertIn("recording run", folded)
+
     def test_agent_docs_reference_the_glossary_and_the_adrs(self):
         agent_docs = _read("AGENTS.md") + _read("docs/agents/domain.md")
         self.assertIn("GLOSSARY.md", agent_docs)

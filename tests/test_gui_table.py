@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QTabWidget,
+    QToolButton,
     QWidget,
 )
 
@@ -1579,6 +1580,171 @@ class EventTableTests(unittest.TestCase):
                 for label in controls.findChildren(QLabel) if not label.isHidden()
             )
         )
+
+    def test_advanced_strips_have_compact_default_visibility(self):
+        window = self.window
+        candidate_toggle = window.findChild(QToolButton, "candidateAdvancedToggle")
+        candidate_panel = window.findChild(QWidget, "candidateAdvancedPanel")
+        overlay_toggle = window.findChild(QToolButton, "overlayAdvancedToggle")
+        overlay_panel = window.findChild(QWidget, "overlayAdvancedPanel")
+        self.assertIsNotNone(candidate_toggle)
+        self.assertIsNotNone(candidate_panel)
+        self.assertIsNotNone(overlay_toggle)
+        self.assertIsNotNone(overlay_panel)
+
+        # Candidate limits are hidden until the strip is opened, but the strip
+        # and its explanatory sentence stay visible.
+        self.assertFalse(candidate_toggle.isChecked())
+        self.assertEqual("Show ▸", candidate_toggle.text())
+        self.assertTrue(candidate_panel.isHidden())
+        summaries = [
+            label for label in window.findChildren(QLabel)
+            if label.text() == "Detection limits are hidden until Advanced Options is opened."
+        ]
+        self.assertEqual(1, len(summaries))
+        self.assertFalse(summaries[0].isHidden())
+
+        # Overlay shows its primary controls and hides only the rare ones.
+        self.assertFalse(overlay_toggle.isChecked())
+        self.assertEqual("Show ▸", overlay_toggle.text())
+        self.assertTrue(overlay_panel.isHidden())
+        primary = window.findChild(QWidget, "overlayPrimaryGrid")
+        self.assertIsNotNone(primary)
+        self.assertFalse(primary.isHidden())
+
+        # Race start is open by default, and the diagnostic note stays visible.
+        self.assertTrue(window.race_start_section.toggle.isChecked())
+        self.assertFalse(window.race_start_section.content.isHidden())
+        note = window.findChild(QLabel, "nativeOnlyNote")
+        self.assertFalse(note.isHidden())
+
+    def test_overlay_primary_grid_has_exact_labels_and_two_columns(self):
+        window = self.window
+        primary = window.findChild(QWidget, "overlayPrimaryGrid")
+        self.assertIsNotNone(primary)
+        grid = primary.layout()
+        self.assertIsInstance(grid, QGridLayout)
+        self.assertEqual(2, grid.columnCount())
+
+        labels = sorted(label.text() for label in primary.findChildren(QLabel))
+        self.assertEqual(
+            ["Detected: —", "Intro length:", "Leaderboard rows:", "Video title"], labels
+        )
+        self.assertEqual(
+            "Create the Final video with Overlays", window.overlay_enabled.text()
+        )
+        self.assertEqual(
+            "Burn in standings (inside selected clips)", window.leaderboard_enabled.text()
+        )
+        self.assertIn("Final video", window.overlay_enabled.text())
+        self.assertIn("Overlays", window.overlay_enabled.text())
+        self.assertIn("Native-only mode (diagnostic)", window.overlay_enabled.toolTip())
+
+        # None of the advanced controls leak into the primary grid.
+        advanced_widgets = (
+            window.broll_enabled, window.broll_camera_group, window.overlay_font_family,
+            window.font_dir_btn, window.overlay_time_offset, window.overlay_width,
+        )
+        self.assertFalse(any(widget in primary.findChildren(QWidget) for widget in advanced_widgets))
+        self.assertEqual("Fallback width", window.overlay_width.accessibleName())
+        self.assertEqual("Fallback height", window.overlay_height.accessibleName())
+        self.assertEqual("Fallback FPS", window.overlay_fps.accessibleName())
+
+    def test_advanced_toggles_show_and_hide_their_panels(self):
+        window = self.window
+        for toggle_name, panel_name in (
+            ("candidateAdvancedToggle", "candidateAdvancedPanel"),
+            ("overlayAdvancedToggle", "overlayAdvancedPanel"),
+        ):
+            with self.subTest(toggle=toggle_name):
+                toggle = window.findChild(QToolButton, toggle_name)
+                panel = window.findChild(QWidget, panel_name)
+                self.assertTrue(panel.isHidden())
+                self.assertEqual("Show ▸", toggle.text())
+
+                toggle.click()
+                self.assertTrue(toggle.isChecked())
+                self.assertEqual("Hide ▾", toggle.text())
+                self.assertFalse(panel.isHidden())
+
+                toggle.click()
+                self.assertFalse(toggle.isChecked())
+                self.assertEqual("Show ▸", toggle.text())
+                self.assertTrue(panel.isHidden())
+
+        summary = [
+            label for label in window.findChildren(QLabel)
+            if label.text() == "Detection limits are hidden until Advanced Options is opened."
+        ]
+        self.assertFalse(summary[0].isHidden())
+
+    def test_advanced_toggles_persist_immediately_and_restore_on_reopen(self):
+        window = self.window
+        candidate_toggle = window.findChild(QToolButton, "candidateAdvancedToggle")
+        overlay_toggle = window.findChild(QToolButton, "overlayAdvancedToggle")
+        candidate_toggle.click()
+        overlay_toggle.click()
+
+        loaded = window.settings_store.load()
+        self.assertTrue(loaded.candidate_advanced_expanded)
+        self.assertTrue(loaded.overlay_advanced_expanded)
+
+        candidate_toggle.click()
+        loaded = window.settings_store.load()
+        self.assertFalse(loaded.candidate_advanced_expanded)
+        self.assertTrue(loaded.overlay_advanced_expanded)
+        # An ordinary autosave still carries both view-state fields.
+        window.intro_seconds.setValue(9.0)
+        loaded = window.settings_store.load()
+        self.assertEqual(9.0, loaded.intro_seconds)
+        self.assertFalse(loaded.candidate_advanced_expanded)
+        self.assertTrue(loaded.overlay_advanced_expanded)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+
+        reopened_candidate = reopened.findChild(QToolButton, "candidateAdvancedToggle")
+        reopened_overlay = reopened.findChild(QToolButton, "overlayAdvancedToggle")
+        self.assertFalse(reopened_candidate.isChecked())
+        self.assertEqual("Show ▸", reopened_candidate.text())
+        self.assertTrue(reopened.findChild(QWidget, "candidateAdvancedPanel").isHidden())
+        self.assertTrue(reopened_overlay.isChecked())
+        self.assertEqual("Hide ▾", reopened_overlay.text())
+        self.assertFalse(reopened.findChild(QWidget, "overlayAdvancedPanel").isHidden())
+
+    def test_advanced_toggles_stay_enabled_and_persist_during_a_recording_run(self):
+        window = self.window
+        ordinary = (
+            window.pre, window.output, window.overlay_enabled, window.chk_marker,
+        )
+        toggles = (
+            window.findChild(QToolButton, "candidateAdvancedToggle"),
+            window.findChild(QToolButton, "overlayAdvancedToggle"),
+        )
+        self.assertTrue(all(widget.isEnabled() for widget in ordinary + toggles))
+        saved_pre = window.settings_store.load().pre_roll
+
+        window._begin_activity("record")
+        try:
+            self.assertFalse(any(widget.isEnabled() for widget in ordinary))
+            self.assertTrue(all(widget.isEnabled() for widget in toggles))
+            # A programmatic edit to a locked setting must not be persisted by
+            # the narrow view-state save path.
+            window.pre.setValue(11.0)
+            for toggle in toggles:
+                toggle.click()
+
+            loaded = window.settings_store.load()
+            self.assertTrue(loaded.candidate_advanced_expanded)
+            self.assertTrue(loaded.overlay_advanced_expanded)
+            self.assertEqual(saved_pre, loaded.pre_roll)
+        finally:
+            window._finish_activity("record")
+
+        self.assertTrue(all(widget.isEnabled() for widget in ordinary))
+        self.assertTrue(all(widget.isEnabled() for widget in toggles))
 
     def test_layout_constraints_keep_table_log_and_native_note_intact(self):
         window = self.window

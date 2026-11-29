@@ -168,6 +168,11 @@ class AppSettings:
         default_factory=lambda: DEFAULT_CANDIDATE_THRESHOLDS.copy()
     )
 
+    # Persisted view state for the inline Advanced Options strips. Both start
+    # collapsed so older settings files open with the compact layout.
+    candidate_advanced_expanded: bool = False
+    overlay_advanced_expanded: bool = False
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -274,6 +279,12 @@ class AppSettings:
             "overlay_fps": number("overlay_fps", defaults.overlay_fps, 0, 240, integer=True),
             "scan_sessions_mode": scan_sessions_mode,
             "scan_session_nums": scan_session_nums,
+            "candidate_advanced_expanded": boolean(
+                "candidate_advanced_expanded", defaults.candidate_advanced_expanded
+            ),
+            "overlay_advanced_expanded": boolean(
+                "overlay_advanced_expanded", defaults.overlay_advanced_expanded
+            ),
         }
         filters = defaults.filters.copy()
         if isinstance(value.get("filters"), dict):
