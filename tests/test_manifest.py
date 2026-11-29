@@ -59,6 +59,59 @@ class ManifestTests(unittest.TestCase):
                          [event.event_id for event in manifest["events"]])
         self.assertEqual(["", "", ""], [event.replay_tape_id for event in manifest["events"]])
 
+    def test_legacy_manifest_gets_strict_contract_defaults_without_a_final_video(self):
+        raw = old_manifest()
+        raw["combined_output"] = "C:/old/highlights.mp4"
+
+        migrated = migrate_manifest(raw)
+
+        self.assertEqual(4, CURRENT_SCHEMA_VERSION)
+        self.assertEqual(4, migrated["schema_version"])
+        self.assertEqual("native_only", migrated["output_mode"])
+        self.assertEqual("unknown", migrated["run_status"])
+        self.assertEqual({
+            "native_clips": "unknown",
+            "combined_video": "success",
+            "presentation": "unknown",
+        }, migrated["stages"])
+        # A legacy combined output is still the Combined video, never a Final video.
+        self.assertEqual("C:/old/highlights.mp4", migrated["combined_output"])
+        self.assertIsNone(migrated["final_output"])
+        self.assertEqual(
+            ["old-marker-id", "old-race-start-id", "old-candidate-id"],
+            [event["event_id"] for event in migrated["events"]],
+        )
+        self.assertEqual(PROVENANCE_REPLAY_MARKER, migrated["events"][0]["provenance"])
+        self.assertNotIn("final_output", raw)
+        self.assertNotIn("stages", raw)
+
+    def test_cancelled_legacy_manifest_is_stopped_and_future_schema_keeps_its_version(self):
+        raw = old_manifest()
+        raw["cancelled"] = True
+
+        migrated = migrate_manifest(raw)
+
+        self.assertEqual("stopped", migrated["run_status"])
+        raw["schema_version"] = 99
+        future = migrate_manifest(raw)
+        self.assertEqual(99, future["schema_version"])
+        self.assertEqual("stopped", future["run_status"])
+        self.assertIsNone(future["final_output"])
+
+    def test_final_output_is_derived_only_from_a_successful_render(self):
+        raw = old_manifest()
+        raw["overlay_settings"] = {"overlay_enabled": True}
+        raw["render"] = {"attempted": True, "final_ok": True, "output": "C:/run/highlights.mp4"}
+
+        migrated = migrate_manifest(raw)
+
+        self.assertEqual("overlays", migrated["output_mode"])
+        self.assertEqual("C:/run/highlights.mp4", migrated["final_output"])
+        self.assertEqual("success", migrated["stages"]["presentation"])
+
+        failed = dict(raw, render={"attempted": True, "final_ok": False, "error": "no libass"})
+        self.assertIsNone(migrate_manifest(failed)["final_output"])
+
     def test_migrate_does_not_downgrade_a_future_schema(self):
         raw = old_manifest()
         raw["schema_version"] = 99

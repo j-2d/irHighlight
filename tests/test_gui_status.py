@@ -440,7 +440,7 @@ class ScanStatusTests(unittest.TestCase):
         worker.checked.emit({"track_name": "", "connected": True, "session_num": 2})
         self.assertEqual("Detected: —", window.detected_track.text)
 
-    def test_render_failure_status_is_logged_without_failing_the_recording(self):
+    def test_overlay_presentation_failure_status_is_logged_and_fails_the_run(self):
         window = StubWindow()
         window.incidents = [Incident(
             time=1.0, kind="Replay incident marker", severity="Official",
@@ -457,21 +457,77 @@ class ScanStatusTests(unittest.TestCase):
         with patch.object(main_window_module, "NativeRecorder", recorder_factory):
             window._start_recording()
 
-        recorder.status.emit(
-            "Overlay rendering failed; the native clips and combined video were preserved."
+        failure = (
+            "Overlay presentation failed; no Final video was created. "
+            "The Combined video (C:/run/highlights.mp4) and Native clips were preserved."
         )
+        recorder.status.emit(failure)
 
         self.assertTrue(recorder.started)
-        self.assertIn(
-            "Overlay rendering failed; the native clips and combined video were preserved.",
-            window.logs,
-        )
-        self.assertEqual("Overlays skipped • native video preserved", window.connection_status.text)
+        self.assertIn(failure, window.logs)
+        self.assertEqual("Recording failed • no Final video", window.connection_status.text)
+        self.assertNotIn("skipped", window.connection_status.text.lower())
+        self.assertNotIn("success", window.connection_status.text.lower())
+        # The status handler logs; it does not itself raise an error dialog.
         self.assertEqual([], window.errors)
         # Overlay kwargs come from the saved AppSettings, not from omitted GUI state.
         self.assertTrue(captured["overlay_enabled"])
         self.assertTrue(captured["broll_enabled"])
         self.assertEqual("Final", captured["event_name"])
+        self.assertEqual("overlays", window._record_output_mode)
+
+    def test_start_recording_stores_native_only_mode_from_getattr_default(self):
+        class _NativeOnlySettingsStore(_SettingsStoreStub):
+            def load(self):
+                return AppSettings(event_name="", overlay_enabled=False)
+
+        window = StubWindow()
+        window.settings_store = _NativeOnlySettingsStore()
+        window.incidents = [Incident(
+            time=1.0, kind="Replay incident marker", severity="Official",
+            description="marker", frame=60, include=True, source="iRacing replay marker",
+        )]
+        window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", lambda *a, **k: FakeRecorder()):
+            window._start_recording()
+
+        self.assertEqual("native_only", window._record_output_mode)
+
+    def test_done_status_uses_final_video_in_overlay_mode(self):
+        window = StubWindow()
+        window._record_output_mode = "overlays"
+        window._open_path = lambda path: None
+        with patch.object(main_window_module.QMessageBox, "information") as information:
+            window._record_done("C:/run/highlights.mp4")
+
+        self.assertEqual("Recording complete • Final video", window.connection_status.text)
+        self.assertTrue(any("Final video" in line for line in window.logs))
+        self.assertIn("Final video", information.call_args.args[2])
+
+    def test_cancelled_status_keeps_a_failed_presentation_visible(self):
+        window = StubWindow()
+        window._record_failed = True
+        window._open_path = lambda path: None
+        with patch.object(main_window_module.QMessageBox, "information"):
+            window._record_cancelled("C:/run/highlights_20261127.mp4")
+
+        self.assertEqual("Recording failed • no Final video", window.connection_status.text)
+        self.assertTrue(any("failed stage" in line for line in window.logs))
+
+    def test_done_status_reports_native_only_diagnostic_combined_video(self):
+        window = StubWindow()
+        window._record_output_mode = "native_only"
+        window._open_path = lambda path: None
+        with patch.object(main_window_module.QMessageBox, "information") as information:
+            window._record_done("C:/run/highlights_20261127.mp4")
+
+        self.assertEqual("Native-only (diagnostic) run complete", window.connection_status.text)
+        self.assertTrue(any(
+            "Native-only (diagnostic) run complete" in line and "Combined video" in line
+            for line in window.logs
+        ))
+        self.assertIn("Combined video", information.call_args.args[2])
+        self.assertNotIn("Final video", information.call_args.args[2])
 
 
 if __name__ == "__main__":

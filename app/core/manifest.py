@@ -1,9 +1,13 @@
 """Read and migrate Run manifests.
 
 Schema 3 separates Provenance from Severity and gives every Event a stable
-identity. Manifests written under older schemas remain readable: their fields
-are defaulted and their legacy severity values are interpreted under the new
-distinction instead of being discarded.
+identity. Schema 4 adds the strict output contract: a Run manifest records its
+output mode, run status, per-stage status, the Combined video path and a Final
+video path that is only ever populated by a real overlaid output. Manifests
+written under older schemas remain readable: their fields are defaulted and
+their legacy severity values are interpreted under the Provenance/Severity
+distinction instead of being discarded. A Final video is never inferred from a
+legacy combined output alone.
 """
 
 from __future__ import annotations
@@ -17,7 +21,9 @@ from typing import Any
 from .event_identity import PROVENANCE_CANDIDATE, infer_provenance
 from .models import Incident
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
+
+_STAGE_NAMES = ("native_clips", "combined_video", "presentation")
 
 _INCIDENT_FIELDS = frozenset(field.name for field in fields(Incident))
 
@@ -51,12 +57,74 @@ def incident_from_dict(data: dict[str, Any]) -> Incident:
     return Incident(**_normalize_event(values))
 
 
+def _migrate_strict_contract(result: dict[str, Any]) -> None:
+    """Default the schema-4 output contract without inventing a Final video."""
+
+    overlay_settings = result.get("overlay_settings")
+    if not isinstance(overlay_settings, dict):
+        overlay_settings = {}
+
+    if "output_mode" not in result:
+        result["output_mode"] = (
+            "overlays" if overlay_settings.get("overlay_enabled") is True else "native_only"
+        )
+
+    if "run_status" not in result:
+        # A cancelled run is the only old status we can infer safely. Every
+        # other legacy run stays "unknown" instead of being called a success.
+        result["run_status"] = "stopped" if result.get("cancelled") else "unknown"
+
+    render = result.get("render")
+    if not isinstance(render, dict):
+        render = {}
+
+    raw_stages = result.get("stages")
+    if not isinstance(raw_stages, dict):
+        raw_stages = {}
+    stages = {
+        name: raw_stages[name]
+        for name in _STAGE_NAMES
+        if isinstance(raw_stages.get(name), str) and raw_stages[name]
+    }
+    for name in _STAGE_NAMES:
+        stages.setdefault(name, "unknown")
+
+    # Legacy fields only settle a stage when they are unambiguous. An absent
+    # render report never turns a presentation into a success.
+    if stages["presentation"] == "unknown" and render.get("final_ok") is True:
+        stages["presentation"] = "success"
+    if (
+        stages["presentation"] == "unknown"
+        and render.get("final_ok") is False
+        and render.get("error")
+        and result["output_mode"] == "overlays"
+    ):
+        stages["presentation"] = "failed"
+    if stages["combined_video"] == "unknown" and result.get("combined_output"):
+        stages["combined_video"] = "success"
+    if stages["native_clips"] == "unknown" and result.get("clips"):
+        stages["native_clips"] = "success"
+    result["stages"] = stages
+
+    # "combined_output" keeps its legacy key but now means the Combined video.
+    result.setdefault("combined_output", None)
+
+    # A legacy combined_output is NOT a Final video. Only a successful render
+    # report can establish one.
+    if "final_output" not in result:
+        reported = render.get("output")
+        result["final_output"] = (
+            str(reported) if render.get("final_ok") is True and reported else None
+        )
+
+
 def migrate_manifest(raw: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of a manifest normalized for schema 3.
+    """Return a copy of a manifest normalized for schema 4.
 
     Older schemas are bumped to the current version. An unknown future version
     is left intact rather than downgraded; its known fields are still
-    normalized so the app can read what it understands.
+    normalized so the app can read what it understands. The input is never
+    mutated.
     """
 
     result = copy.deepcopy(raw)
@@ -73,6 +141,7 @@ def migrate_manifest(raw: dict[str, Any]) -> dict[str, Any]:
             _normalize_event(event) if isinstance(event, dict) else event
             for event in events
         ]
+    _migrate_strict_contract(result)
     return result
 
 

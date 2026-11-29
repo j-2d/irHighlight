@@ -711,7 +711,7 @@ class NativeRecorderTests(RecorderTestCase):
         recorder_module.NativeVideoWatcher = self._original_watcher
         super().tearDown()
 
-    def test_records_each_selected_incident_and_writes_manifest(self):
+    def test_no_ffmpeg_preserves_native_clips_and_claims_no_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             video_dir = root / "videos"
@@ -735,13 +735,18 @@ class NativeRecorderTests(RecorderTestCase):
                 gateway_factory=lambda: gateway,
             )
             errors = []
+            done = []
             recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
 
             self.force_no_ffmpeg()
             recorder.run()
 
-            self.assertEqual([], errors)
-            # Only the two included events are captured.
+            self.assertEqual(1, len(errors))
+            self.assertIn("FFmpeg was not found", errors[0])
+            self.assertEqual([], done)
+            # Only the two included events are captured, and both Native clips
+            # survive even though no Combined video could be produced.
             self.assertEqual(2, len(recorder._clips))
             self.assertTrue(all(path.is_file() for path in recorder._clips))
             self.assertEqual("Recorded", incidents[0].recording_status)
@@ -750,18 +755,67 @@ class NativeRecorderTests(RecorderTestCase):
             manifest_path = output_dir / "highlight_manifest.json"
             self.assertTrue(manifest_path.is_file())
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(4, manifest["schema_version"])
+            self.assertEqual("native_only", manifest["output_mode"])
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertEqual("success", manifest["stages"]["native_clips"])
+            self.assertEqual("failed", manifest["stages"]["combined_video"])
+            self.assertEqual("skipped", manifest["stages"]["presentation"])
+            self.assertIsNone(manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
             self.assertEqual(False, manifest["cancelled"])
             self.assertEqual(1.0, manifest["pre_roll_seconds"])
             self.assertEqual(1.0, manifest["post_roll_seconds"])
             self.assertEqual(str(video_dir), manifest["native_video_dir"])
             self.assertIsNone(manifest["fallback_video_dir"])
             self.assertEqual([str(path) for path in recorder._clips], manifest["clips"])
-            self.assertIsNone(manifest["combined_output"])
             self.assertEqual([event.to_dict() for event in incidents], manifest["events"])
             self.assertIn("created_at", manifest)
             # Capture must be stopped and playback paused at the end.
             self.assertFalse(gateway.capture_active)
             self.assertFalse(gateway.playing)
+
+    def test_native_only_success_writes_strict_contract_and_keeps_native_clips(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            output = root / "output"
+            gateway = FakeGateway(video_dir=video_dir)
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(output),
+                video_dir=str(video_dir), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            errors = []
+            done = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+            recorder.status.connect(statuses.append)
+
+            recorder.run()
+
+            combined = output / f"highlights_{recorder._run_timestamp}.mp4"
+            self.assertEqual([], errors)
+            self.assertEqual([str(combined)], done)
+            self.assertTrue(combined.is_file())
+            self.assertTrue(any("Native-only (diagnostic)" in line for line in statuses))
+            self.assertTrue(any("Combined video" in line for line in statuses))
+            self.assertEqual(2, len(recorder._clips))
+            self.assertTrue(all(path.is_file() for path in recorder._clips))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(4, manifest["schema_version"])
+            self.assertEqual("native_only", manifest["output_mode"])
+            self.assertEqual("success", manifest["run_status"])
+            self.assertEqual({
+                "native_clips": "success",
+                "combined_video": "success",
+                "presentation": "skipped",
+            }, manifest["stages"])
+            self.assertEqual(str(combined), manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
+            self.assertEqual([str(path) for path in recorder._clips], manifest["clips"])
 
     def test_records_from_fallback_when_saved_video_folder_is_the_old_default(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -847,11 +901,21 @@ class NativeRecorderTests(RecorderTestCase):
 
             recorder._record_one = record_and_stop
             recorder._combine_clips = lambda force=False: combined if force and recorder._clips else None
+            done = []
+            errors = []
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
             recorder.run()
+
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
 
         self.assertTrue(recorder.was_cancelled)
         self.assertEqual([str(combined)], cancelled)
+        self.assertEqual([], done)
+        self.assertEqual([], errors)
         self.assertTrue(any("Highlight output created" in s for s in statuses))
+        self.assertEqual("stopped", manifest["run_status"])
+        self.assertIsNone(manifest["final_output"])
 
     def test_recording_starts_before_incident_and_ends_after_it(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1042,18 +1106,26 @@ class NativeRecorderTests(RecorderTestCase):
                 settle_seconds=0.0, gateway_factory=lambda: gateway,
             )
             errors = []
+            done = []
             statuses = []
             recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
             recorder.status.connect(statuses.append)
 
             recorder.run()
 
-            self.assertEqual([], errors)
+            self.assertEqual(1, len(errors))
+            self.assertIn("not every selected event", errors[0].lower())
+            self.assertEqual([], done)
             self.assertEqual("No native file detected", incident.recording_status)
             self.assertIsNone(incident.output_path)
             self.assertEqual([], recorder._clips)
             self.assertTrue(any("No new native video file" in line for line in statuses))
             self.assertEqual([], list(video_dir.glob("*")))
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertEqual("failed", manifest["stages"]["native_clips"])
+            self.assertIsNone(manifest["final_output"])
 
     def test_seek_timeout_retries_then_reports_target_and_replay_frames(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1301,7 +1373,7 @@ class NativeRecorderTests(RecorderTestCase):
         self.assertEqual(1, len(processes))
         self.assertTrue(processes[0].terminated)
 
-    def test_successful_combine_names_file_with_timestamp_and_deletes_clips(self):
+    def test_successful_combine_names_file_with_timestamp_and_retains_clips(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             video_dir = root / "videos"
@@ -1320,8 +1392,9 @@ class NativeRecorderTests(RecorderTestCase):
             recorder._run_timestamp = "20261127_153000"
 
             done = []
+            errors = []
             recorder.done.connect(done.append)
-            original_run_ffmpeg = recorder._run_ffmpeg
+            recorder.error.connect(errors.append)
 
             def fake_run_ffmpeg(command, timeout, *, interruptible=True):
                 output = Path(command[-1])
@@ -1331,11 +1404,19 @@ class NativeRecorderTests(RecorderTestCase):
             recorder._run_ffmpeg = fake_run_ffmpeg
             recorder.run()
 
+            self.assertEqual([], errors)
             self.assertEqual(1, len(done))
-            final_output = Path(done[0])
-            self.assertEqual("highlights_20261127_153000.mp4", final_output.name)
-            self.assertTrue(final_output.exists())
-            self.assertEqual([], list((root / "output").glob("clip_*.mp4")))
+            combined = Path(done[0])
+            self.assertEqual("highlights_20261127_153000.mp4", combined.name)
+            self.assertTrue(combined.exists())
+            clips = sorted((root / "output").glob("clip_*.mp4"))
+            self.assertEqual(2, len(clips))
+            self.assertTrue(all(clip.is_file() for clip in clips))
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("success", manifest["run_status"])
+            self.assertEqual(str(combined), manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
+            self.assertEqual(sorted(str(clip) for clip in clips), sorted(manifest["clips"]))
 
     def test_status_reports_watched_folder_and_extensions(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1744,7 +1825,7 @@ class OverlayRecorderTests(RecorderTestCase):
             self.assertTrue(Path(raw).exists())
             self.assertTrue((root / "output" / "highlight_manifest.json").exists())
 
-    def test_raw_combine_and_clips_survive_a_failed_overlay_render(self):
+    def test_failed_presentation_emits_error_and_preserves_combined_and_native_clips(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / "output"
@@ -1757,7 +1838,11 @@ class OverlayRecorderTests(RecorderTestCase):
             )
             recorder._run_ffmpeg = fake_combine_ffmpeg
             statuses = []
+            errors = []
+            done = []
             recorder.status.connect(statuses.append)
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
             failed = RenderResult(attempted=True, error="no libass")
             with patch.object(recorder_module.OverlayRenderer, "render_all", return_value=failed):
                 recorder.run()
@@ -1767,9 +1852,121 @@ class OverlayRecorderTests(RecorderTestCase):
             self.assertEqual(b"combined", raw_files[0].read_bytes())
             self.assertEqual(2, len(recorder._clips))
             self.assertTrue(all(path.exists() for path in recorder._clips))
+            self.assertEqual(1, len(errors))
+            self.assertEqual([], done)
+            self.assertTrue(any("Overlay presentation failed" in line for line in statuses))
             self.assertTrue(any("preserved" in line.lower() for line in statuses))
             manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(4, manifest["schema_version"])
+            self.assertEqual("overlays", manifest["output_mode"])
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertEqual("failed", manifest["stages"]["presentation"])
             self.assertEqual(str(raw_files[0]), manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
+
+    def test_stop_safely_with_failed_presentation_reports_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, overlay_enabled=True,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            original_record = recorder._record_one
+
+            def record_and_stop(*args, **kwargs):
+                clip = original_record(*args, **kwargs)
+                recorder._stop = True
+                return clip
+
+            recorder._record_one = record_and_stop
+            errors = []
+            done = []
+            cancelled = []
+            statuses = []
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+            recorder.cancelled.connect(cancelled.append)
+            recorder.status.connect(statuses.append)
+
+            failed = RenderResult(attempted=True, error="no libass")
+            with patch.object(recorder_module.OverlayRenderer, "render_all", return_value=failed):
+                recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertEqual([], done)
+            self.assertEqual(1, len(cancelled))
+            self.assertTrue(any("Overlay presentation failed" in line for line in statuses))
+            self.assertTrue(all(path.is_file() for path in recorder._clips))
+            self.assertEqual(1, len(list(output.glob("highlights_*.mp4"))))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertEqual("failed", manifest["stages"]["presentation"])
+            self.assertIsNone(manifest["final_output"])
+            self.assertIsNotNone(manifest["combined_output"])
+
+    def test_missing_presentation_stage_in_overlay_mode_is_not_a_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, overlay_enabled=True,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            errors = []
+            done = []
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+
+            # The Combined video succeeds, but no presentation stage is
+            # recorded at all: an absent stage must not become a success.
+            with patch.object(recorder, "_post_combine", return_value=None):
+                recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertEqual([], done)
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertEqual("success", manifest["stages"]["combined_video"])
+            self.assertNotEqual("success", manifest["stages"]["presentation"])
+            self.assertIsNotNone(manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
+
+    def test_missing_ffmpeg_prevents_success_in_overlay_mode_and_preserves_clips(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            gateway = OverlayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, overlay_enabled=True,
+            )
+            self.force_no_ffmpeg()
+            errors = []
+            done = []
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+
+            recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertIn("FFmpeg was not found", errors[0])
+            self.assertEqual([], done)
+            self.assertEqual(2, len(recorder._clips))
+            self.assertTrue(all(path.is_file() for path in recorder._clips))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertEqual("failed", manifest["stages"]["combined_video"])
+            self.assertEqual("failed", manifest["stages"]["presentation"])
+            self.assertIsNone(manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
 
     def test_manifest_records_render_plan_settings_and_track(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1793,13 +1990,20 @@ class OverlayRecorderTests(RecorderTestCase):
                 recorder.run()
 
             manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(3, manifest["schema_version"])
+            self.assertEqual(4, manifest["schema_version"])
+            self.assertEqual("overlays", manifest["output_mode"])
+            self.assertEqual("success", manifest["run_status"])
+            self.assertEqual("success", manifest["stages"]["presentation"])
             self.assertEqual("Road America - Full Course", manifest["track_name"])
             self.assertEqual("Summer Cup", manifest["event_name"])
             self.assertIsNone(manifest["broll_clip"])
             self.assertEqual(5, manifest["overlay_settings"]["leaderboard_rows"])
             self.assertTrue(manifest["overlay_settings"]["overlay_enabled"])
-            self.assertEqual(str(final), manifest["combined_output"])
+            self.assertEqual(
+                str(output / f"highlights_{recorder._run_timestamp}.mp4"),
+                manifest["combined_output"],
+            )
+            self.assertEqual(str(final), manifest["final_output"])
             self.assertEqual(2, len(manifest["render_plan"]["clips"]))
             self.assertTrue(manifest["render"]["final_ok"])
 
@@ -1849,7 +2053,11 @@ class OverlayRecorderTests(RecorderTestCase):
             self.assertEqual(1, len(intro_files))
             self.assertIn("0:00:00.25", intro_files[0].read_text(encoding="utf-8"))
             manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(str(final), manifest["combined_output"])
+            self.assertEqual(str(final), manifest["final_output"])
+            archived = list(output.glob("highlights_*_raw.mp4"))
+            self.assertEqual(1, len(archived))
+            self.assertEqual(str(archived[0]), manifest["combined_output"])
+            self.assertTrue(archived[0].is_file())
             self.assertEqual(0.25, manifest["overlay_settings"]["broll_time_offset"])
 
     def test_cleared_driver_names_are_not_reseeded_during_recording(self):

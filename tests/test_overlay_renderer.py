@@ -349,26 +349,39 @@ class RendererStageTests(unittest.TestCase):
             self.assertIn("aac", command)
             self.assertEqual([], list((root / "output").glob("clip_*.ass")))
 
-    def test_failed_no_event_encode_falls_back_to_original_source(self):
+    def test_failed_encode_reports_failure_without_a_final_video(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            renderer, _ffmpeg, statuses = make_renderer(root, fail_encode=True)
+            renderer, ffmpeg, statuses = make_renderer(root, fail_encode=True)
             (root / "output").mkdir(parents=True)
             clip = root / "output" / "clip.mp4"
             clip.write_bytes(b"native")
+            raw = root / "output" / "highlights_20261127_120000.mp4"
+            raw.write_bytes(b"raw combine")
             plan, incident = empty_events_clip(clip)
 
-            output = renderer.render_clip(plan.clips[0], incident, VideoGeometry(1280, 720, 60), 1)
+            with patch.object(renderer_module.shutil, "which", return_value="ffmpeg"):
+                result = renderer.render_all(plan, [incident], None, raw, sample_clip=clip)
 
-            self.assertEqual(clip, output)
+            self.assertFalse(result.final_ok)
+            self.assertIsNone(result.output)
+            self.assertTrue(result.failed_stages)
+            self.assertIn("Overlay presentation failed", result.error)
+            self.assertFalse((root / "output" / "highlights.mp4").exists())
+            self.assertFalse((root / "output" / "highlights_overlay.mp4").exists())
             self.assertFalse((root / "output" / "clip_001_overlay.mp4").exists())
             self.assertEqual(b"native", clip.read_bytes())
-            self.assertTrue(any("native clip was preserved" in line for line in statuses))
+            self.assertEqual(b"raw combine", raw.read_bytes())
+            self.assertFalse(raw.with_name(raw.stem + "_raw.mp4").exists())
+            self.assertTrue(any("failed" in line.lower() for line in statuses))
+            self.assertTrue(any(str(raw) in line for line in statuses))
+            # No concat pass is attempted once a promised stage has failed.
+            self.assertFalse(any("-f" in command and "concat" in command for command in ffmpeg.commands))
 
-    def test_overlay_failure_keeps_original_clip_in_final_concat(self):
+    def test_failed_per_clip_overlay_yields_no_final_video(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            renderer, _ffmpeg, _statuses = make_renderer(root)
+            renderer, _ffmpeg, statuses = make_renderer(root)
             (root / "output").mkdir(parents=True)
             clip = root / "output" / "clip.mp4"
             clip.write_bytes(b"native")
@@ -380,18 +393,61 @@ class RendererStageTests(unittest.TestCase):
                     patch.object(OverlayRenderer, "render_clip", return_value=None):
                 result = renderer.render_all(plan, [incident], None, raw, sample_clip=clip)
 
+            self.assertFalse(result.final_ok)
+            self.assertIsNone(result.output)
+            self.assertEqual([], result.rendered_clips)
+            self.assertIn("clip_1", result.failed_stages)
+            self.assertIn("Overlay presentation failed", result.error)
+            self.assertFalse((root / "output" / "highlights.mp4").exists())
+            self.assertEqual([], list((root / "output").glob("overlay_concat*.txt")))
+            self.assertEqual(b"native", clip.read_bytes())
+            self.assertEqual(b"raw combine", raw.read_bytes())
+            self.assertTrue(any("Combined video" in line for line in statuses))
+
+    def test_intro_failure_prevents_a_final_video_when_intro_is_promised(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            renderer, ffmpeg, statuses = make_renderer(root)
+            (root / "output").mkdir(parents=True)
+            clip = root / "output" / "clip.mp4"
+            clip.write_bytes(b"native")
+            raw = root / "output" / "highlights_20261127_120000.mp4"
+            raw.write_bytes(b"raw combine")
+            plan, incident = plan_with_clip(clip)
+
+            with patch.object(renderer_module.shutil, "which", return_value="ffmpeg"), \
+                    patch.object(OverlayRenderer, "render_intro", return_value=None):
+                result = renderer.render_all(plan, [incident], None, raw, sample_clip=clip)
+
+            self.assertFalse(result.intro_ok)
+            self.assertIn("intro", result.failed_stages)
+            self.assertFalse(result.final_ok)
+            self.assertIsNone(result.output)
+            self.assertFalse((root / "output" / "highlights.mp4").exists())
+            self.assertEqual(b"native", clip.read_bytes())
+            self.assertEqual(b"raw combine", raw.read_bytes())
+            self.assertFalse(any("-f" in command and "concat" in command for command in ffmpeg.commands))
+            self.assertTrue(any("Overlay presentation failed" in line for line in statuses))
+
+    def test_zero_length_intro_is_not_a_promised_presentation_stage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            renderer, _ffmpeg, _statuses = make_renderer(root)
+            (root / "output").mkdir(parents=True)
+            renderer.settings.intro_seconds = 0.0
+            clip = root / "output" / "clip.mp4"
+            clip.write_bytes(b"native")
+            raw = root / "output" / "highlights_20261127_120000.mp4"
+            raw.write_bytes(b"raw combine")
+            plan, incident = plan_with_clip(clip)
+
+            with patch.object(renderer_module.shutil, "which", return_value="ffmpeg"), \
+                    patch.object(OverlayRenderer, "render_intro", return_value=None):
+                result = renderer.render_all(plan, [incident], None, raw, sample_clip=clip)
+
             self.assertTrue(result.final_ok)
-            self.assertEqual([str(clip)], result.rendered_clips)
-            listings = sorted((root / "output").glob("overlay_concat*.txt"))
-            self.assertTrue(listings)
-            listing = listings[-1].read_text(encoding="utf-8")
-            self.assertIn(clip.name, listing)
-            self.assertNotIn("clip_001_overlay", listing)
+            self.assertEqual([], result.failed_stages)
             self.assertTrue((root / "output" / "highlights.mp4").exists())
-            self.assertEqual(
-                b"raw combine",
-                (root / "output" / "highlights_20261127_120000_raw.mp4").read_bytes(),
-            )
 
     def test_failed_stream_copy_retries_with_reencode(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -465,6 +521,59 @@ class RendererStageTests(unittest.TestCase):
             self.assertEqual(1, len(concat))
             self.assertIn("-c", concat[0])
             self.assertEqual("copy", concat[0][concat[0].index("-c") + 1])
+            self.assertTrue(any("Preserved the original" in line for line in statuses))
+
+    def test_render_all_reports_the_exact_archived_combined_video(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            renderer, _ffmpeg, _statuses = make_renderer(root)
+            (root / "output").mkdir(parents=True)
+            clip = root / "output" / "clip.mp4"
+            clip.write_bytes(b"native")
+            raw = root / "output" / "highlights_20261127_120000.mp4"
+            raw.write_bytes(b"raw combine")
+            stale = root / "output" / "highlights_20261127_120000_raw.mp4"
+            stale.write_bytes(b"older run")
+            plan, incident = plan_with_clip(clip)
+
+            with patch.object(renderer_module.shutil, "which", return_value="ffmpeg"):
+                result = renderer.render_all(
+                    plan, [incident], None, raw, sample_clip=clip
+                )
+
+            archived = root / "output" / "highlights_20261127_120000_raw_1.mp4"
+            self.assertTrue(result.final_ok)
+            self.assertTrue(archived.is_file())
+            self.assertEqual(str(archived), result.combined_output)
+            self.assertEqual(b"older run", stale.read_bytes())
+
+    def test_failed_final_move_cleans_up_the_temporary_video(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            renderer, _ffmpeg, statuses = make_renderer(root)
+            (root / "output").mkdir(parents=True)
+            clip = root / "output" / "clip.mp4"
+            clip.write_bytes(b"native")
+            raw = root / "output" / "highlights_20261127_120000.mp4"
+            raw.write_bytes(b"raw combine")
+            plan, incident = plan_with_clip(clip)
+            original_replace = Path.replace
+
+            def fail_on_temporary(self, *args, **kwargs):
+                if self.name == "highlights_overlay.mp4":
+                    raise OSError("temporary is locked")
+                return original_replace(self, *args, **kwargs)
+
+            with patch.object(renderer_module.shutil, "which", return_value="ffmpeg"), \
+                    patch.object(Path, "replace", fail_on_temporary):
+                result = renderer.render_all(
+                    plan, [incident], None, raw, sample_clip=clip
+                )
+
+            self.assertFalse(result.final_ok)
+            self.assertIsNone(result.output)
+            self.assertFalse((root / "output" / "highlights_overlay.mp4").exists())
+            self.assertEqual(b"raw combine", raw.read_bytes())
             self.assertTrue(any("Preserved the original" in line for line in statuses))
 
     def test_incident_matches_by_event_id_after_combine_rewrites_output_path(self):
@@ -600,6 +709,10 @@ class RendererStageTests(unittest.TestCase):
         self.assertTrue(data["intro_ok"])
         self.assertTrue(data["final_ok"])
         self.assertEqual(["clip_001_overlay"], data["rendered_clips"])
+        self.assertEqual([], data["failed_stages"])
+        failed = RenderResult(True, error="bad encode", failed_stages=["clip_1"]).to_dict()
+        self.assertFalse(failed["final_ok"])
+        self.assertEqual(["clip_1"], failed["failed_stages"])
 
 
 if __name__ == "__main__":

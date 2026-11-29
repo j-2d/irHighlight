@@ -212,8 +212,22 @@ class NativeRecorder(QThread):
             "final_ok": False,
             "output": None,
             "error": "",
+            "failed_stages": [],
         }
         self._overlay_rendered = False
+        # Strict output contract state. Overlays promise a Final video;
+        # Native-only mode is diagnostic and promises only Native clips and a
+        # Combined video. A run succeeds only when every promised stage works.
+        self.output_mode = "overlays" if self.overlay_enabled else "native_only"
+        self.run_status = "unknown"
+        self.stages: dict[str, str] = {
+            "native_clips": "unknown",
+            "combined_video": "unknown",
+            "presentation": "unknown",
+        }
+        self.combined_output: Path | None = None
+        self.final_output: Path | None = None
+        self.failure_message = ""
 
     @staticmethod
     def _fallback_video_dir(configured: Path) -> Path | None:
@@ -944,21 +958,47 @@ class NativeRecorder(QThread):
             created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         )
 
+    def _combined_after_render(self, raw_output: Path) -> Path:
+        """Find the Combined video after the renderer archived its own copy."""
+
+        expected = raw_output.with_name(
+            raw_output.stem + "_raw" + raw_output.suffix
+        )
+        if expected.exists():
+            return expected
+        archived = sorted(
+            self.output_dir.glob(f"{raw_output.stem}_raw*{raw_output.suffix}")
+        )
+        return archived[-1] if archived else raw_output
+
     def _post_combine(
         self, raw_output: Path | None, *, force: bool = False
     ) -> Path | None:
-        """Single hook for rendering overlays after any combine branch."""
+        """Single hook for Overlay presentation after any combine branch."""
 
-        if (
-            raw_output is None
-            or self._overlay_rendered
-            or not self.overlay_enabled
-            or not self._clips
-            or (self._stop and not force)
-        ):
+        if self._stop and not force:
+            # Stop safely gets one forced presentation pass; this early return
+            # leaves every stage untouched for the non-forced call.
             return raw_output
+        if self.output_mode == "native_only":
+            self.stages["presentation"] = "skipped"
+            return raw_output
+        if self._overlay_rendered:
+            return self.final_output
+        if not self._clips or raw_output is None:
+            self.stages["presentation"] = "failed"
+            if not self.failure_message:
+                self.failure_message = (
+                    "Overlay presentation failed: the Combined video was not available."
+                )
+            self.status.emit(
+                f"{self.failure_message} The Native clips were preserved; "
+                "no Final video was created."
+            )
+            return None
+
         self._overlay_rendered = True
-        self.status.emit("Rendering overlaid highlights…")
+        self.status.emit("Rendering Overlays for the Final video…")
         self._render_plan = self._build_render_plan()
         renderer = OverlayRenderer(
             self.output_dir,
@@ -975,12 +1015,23 @@ class NativeRecorder(QThread):
         )
         self._render_plan.ffmpeg_version = renderer.ffmpeg_version
         self._render_report = result.to_dict()
-        if result.output is None:
+        if result.final_ok is not True or result.output is None:
+            self.stages["presentation"] = "failed"
+            if not self.failure_message:
+                self.failure_message = result.error or "Overlay presentation failed."
             self.status.emit(
-                "Overlay rendering failed; the native clips and combined video were preserved."
+                f"Overlay presentation failed; no Final video was created. "
+                f"The Combined video ({raw_output}) and Native clips were preserved."
             )
-            return raw_output
+            return None
+
         final_output = Path(result.output)
+        reported_combined = getattr(result, "combined_output", None)
+        self.combined_output = (
+            Path(reported_combined)
+            if reported_combined
+            else self._combined_after_render(raw_output)
+        )
         try:
             raw_resolved = raw_output.resolve()
         except OSError:
@@ -994,20 +1045,29 @@ class NativeRecorder(QThread):
                 resolved = Path(incident.output_path)
             if resolved == raw_resolved:
                 incident.output_path = str(final_output)
-        self.status.emit(f"Overlay highlights created: {final_output}")
+        self.stages["presentation"] = "success"
+        self.final_output = final_output
+        self.status.emit(f"Final video created: {final_output}")
         return final_output
 
     def _write_manifest(self, final_output: Path | None = None) -> Path:
+        # The legacy `combined_output` key means the Combined video. Only an
+        # actually written overlaid video is recorded as `final_output`.
         manifest = {
             "schema_version": CURRENT_SCHEMA_VERSION,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "cancelled": self.was_cancelled,
+            "output_mode": self.output_mode,
+            "run_status": self.run_status,
+            "stages": dict(self.stages),
+            "failure_message": self.failure_message,
             "pre_roll_seconds": self.pre_roll,
             "post_roll_seconds": self.post_roll,
             "native_video_dir": str(self.video_dir),
             "fallback_video_dir": str(self.fallback_video_dir) if self.fallback_video_dir else None,
             "clips": [str(path) for path in self._clips],
-            "combined_output": str(final_output) if final_output else None,
+            "combined_output": str(self.combined_output) if self.combined_output else None,
+            "final_output": str(self.final_output) if self.final_output else None,
             "events": [incident.to_dict() for incident in self.incidents],
             "track_name": self.track_name,
             "event_name": self.event_name,
@@ -1095,6 +1155,19 @@ class NativeRecorder(QThread):
             self._cleanup_clips()
 
     def _combine_clips(self, *, force: bool = False) -> Path | None:
+        def succeeded(path: Path) -> Path:
+            # Native clips are always retained, in every output mode.
+            self._finalize_combined_output(path, cleanup=False)
+            self.combined_output = path
+            self.stages["combined_video"] = "success"
+            return path
+
+        def failed(message: str) -> None:
+            self.stages["combined_video"] = "failed"
+            if not self.failure_message:
+                self.failure_message = message
+            self.status.emit(message)
+
         if not self._clips or (self._stop and not force):
             return None
         timestamp = getattr(self, "_run_timestamp", None) or time.strftime("%Y%m%d_%H%M%S")
@@ -1104,12 +1177,14 @@ class NativeRecorder(QThread):
             )
             if destination.resolve() != self._clips[0].resolve():
                 shutil.copy2(self._clips[0], destination)
-            self._finalize_combined_output(destination, cleanup=not self.overlay_enabled)
-            return destination
+            return succeeded(destination)
 
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
-            self.status.emit("FFmpeg was not found; preserving individual native clips.")
+            failed(
+                "FFmpeg was not found; the Native clips were preserved and "
+                "no Combined video was produced."
+            )
             return None
 
         listing = self._available_path(self.output_dir / "ffmpeg_concat.txt")
@@ -1132,10 +1207,10 @@ class NativeRecorder(QThread):
                 combined.unlink(missing_ok=True)
             except OSError:
                 pass
+            self.stages["combined_video"] = "failed"
             return None
         if result is not None and result.returncode == 0 and combined.exists():
-            self._finalize_combined_output(combined, cleanup=not self.overlay_enabled)
-            return combined
+            return succeeded(combined)
 
         self.status.emit("Stream-copy concatenation failed; retrying FFmpeg with re-encoding…")
         try:
@@ -1152,13 +1227,14 @@ class NativeRecorder(QThread):
                 combined.unlink(missing_ok=True)
             except OSError:
                 pass
+            self.stages["combined_video"] = "failed"
             return None
         if result is not None and result.returncode == 0 and combined.exists():
-            self._finalize_combined_output(combined, cleanup=not self.overlay_enabled)
-            return combined
+            return succeeded(combined)
         stderr = result.stderr[-600:] if result is not None and result.stderr else ""
-        self.status.emit(
-            "FFmpeg could not combine the clips; individual native clips were preserved. " + stderr
+        failed(
+            "FFmpeg could not combine the Native clips; the Combined video was not "
+            "produced. The Native clips were preserved. " + stderr
         )
         try:
             combined.unlink(missing_ok=True)
@@ -1169,8 +1245,45 @@ class NativeRecorder(QThread):
     def run(self) -> None:
         gateway: IRacingGateway | None = None
         final_output: Path | None = None
+        combined: Path | None = None
         failed = False
+        error_emitted = False
         original_state = None
+
+        def report_failure(message: str) -> None:
+            nonlocal failed, error_emitted
+            failed = True
+            if not self.failure_message:
+                self.failure_message = message
+            if not error_emitted:
+                error_emitted = True
+                self.error.emit(self.failure_message)
+
+        def check_promised_stages(native_ok: bool) -> None:
+            if not native_ok:
+                report_failure(
+                    "Not every selected Event produced a Native clip; "
+                    "the Recording run is not a success."
+                )
+            elif combined is None or self.stages["combined_video"] != "success":
+                report_failure(
+                    self.failure_message
+                    or "The Combined video was not produced; the Recording run is not a success."
+                )
+            elif (
+                self.output_mode == "overlays"
+                and self.stages["presentation"] != "success"
+            ):
+                report_failure(
+                    self.failure_message
+                    or "Overlay presentation failed; no Final video was created."
+                )
+            elif final_output is None:
+                report_failure(
+                    self.failure_message
+                    or "No promised output was produced; the Recording run is not a success."
+                )
+
         try:
             selected = [incident for incident in self.incidents if incident.include]
             if not selected:
@@ -1242,30 +1355,36 @@ class NativeRecorder(QThread):
                 self.event_done.emit(incident)
                 self.progress.emit(index, len(selected))
 
+            # A run is only complete when every selected Event yielded a Native
+            # clip. A partial set is never reported as a successful run.
+            produced = {incident.event_id for incident, _clip in self._clip_sources}
+            all_native_clips = all(incident.event_id in produced for incident in selected)
+            self.stages["native_clips"] = "success" if all_native_clips else "failed"
+
             if self._stop:
                 self.was_cancelled = True
                 if self._clips:
                     self.status.emit(
-                        "Recording stopped safely. Combining completed native clips into a highlight video…"
+                        "Recording stopped safely. Combining completed Native clips into a Combined video…"
                     )
-                    final_output = self._post_combine(
-                        self._combine_clips(force=True), force=True
-                    )
+                    combined = self._combine_clips(force=True)
+                    final_output = self._post_combine(combined, force=True)
                     if final_output:
                         self.status.emit(f"Highlight output created: {final_output}")
                     else:
                         self.status.emit(
-                            f"Recording cancelled. Individual clips were preserved in: {self.output_dir}"
+                            f"Recording cancelled. Native clips were preserved in: {self.output_dir}"
                         )
                 else:
-                    self.status.emit("Recording cancelled. No native clips were completed.")
+                    self.status.emit("Recording cancelled. No Native clips were completed.")
             else:
-                final_output = self._post_combine(self._combine_clips())
+                combined = self._combine_clips()
+                final_output = self._post_combine(combined)
                 if self._stop:
                     self.was_cancelled = True
                     if self._clips and not final_output:
                         self.status.emit(
-                            "Recording stopped safely. Combining completed native clips into a highlight video…"
+                            "Recording stopped safely. Combining completed Native clips into a Combined video…"
                         )
                         final_output = self._post_combine(
                             self._combine_clips(force=True), force=True
@@ -1274,15 +1393,32 @@ class NativeRecorder(QThread):
                         self.status.emit(f"Highlight output created: {final_output}")
                     elif self._clips:
                         self.status.emit(
-                            f"Recording cancelled. Individual clips were preserved in: {self.output_dir}"
+                            f"Recording cancelled. Native clips were preserved in: {self.output_dir}"
                         )
-                elif final_output:
-                    self.status.emit(f"Highlight output created: {final_output}")
-                elif self._clips:
-                    self.status.emit(f"Individual clips created in: {self.output_dir}")
+                elif final_output and self.output_mode == "native_only":
+                    self.status.emit(
+                        f"Native-only (diagnostic) run: the Combined video is at {final_output}."
+                    )
+                elif not final_output and self._clips:
+                    self.status.emit(
+                        f"Native clips were preserved in: {self.output_dir}; "
+                        "no promised output was produced."
+                    )
+
+                if not self.was_cancelled:
+                    check_promised_stages(all_native_clips)
+
+            # Stop safely is never a success, but a promised stage that failed
+            # during the forced pass must still be reported as a failure.
+            if self.was_cancelled and (
+                self.stages["presentation"] == "failed"
+                or self.stages["combined_video"] == "failed"
+            ):
+                check_promised_stages(True)
         except Exception as exc:
-            failed = True
-            self.error.emit(str(exc))
+            if self.stages["native_clips"] == "unknown":
+                self.stages["native_clips"] = "failed"
+            report_failure(str(exc))
         finally:
             if gateway:
                 try:
@@ -1298,13 +1434,19 @@ class NativeRecorder(QThread):
                 except Exception:
                     pass
                 gateway.close()
+            if failed:
+                self.run_status = "failed"
+            elif self.was_cancelled:
+                self.run_status = "stopped"
+            else:
+                self.run_status = "success"
             try:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 self._write_manifest(final_output)
             except Exception as exc:
-                self.status.emit(f"Could not write highlight manifest: {exc}")
+                self.status.emit(f"Could not write Run manifest: {exc}")
 
             if self.was_cancelled:
                 self.cancelled.emit(str(final_output or self.output_dir))
-            elif not self._stop and not failed:
+            elif not failed and not self._stop:
                 self.done.emit(str(final_output or self.output_dir))
