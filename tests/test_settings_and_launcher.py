@@ -21,6 +21,13 @@ class SettingsStoreTests(unittest.TestCase):
                     pre_roll=4.5,
                     camera_group_name="TV1",
                     filters={"spin": False, "race_start": False},
+                    candidate_thresholds={
+                        "player_incident": 2,
+                        "offtrack": 3,
+                        "spin": 2.25,
+                        "crash": 5.5,
+                        "near_miss": 0.0002,
+                    },
                 )
                 store.save(settings)
 
@@ -38,6 +45,9 @@ class SettingsStoreTests(unittest.TestCase):
                 self.assertFalse(loaded.filters["race_start"])
                 self.assertTrue(defaults.filters["replay_marker"])
                 self.assertTrue(loaded.filters["replay_marker"])
+                self.assertEqual(
+                    settings.candidate_thresholds, loaded.candidate_thresholds
+                )
                 for field_name in (
                     "race_start_enabled",
                     "race_start_auto_detect",
@@ -190,6 +200,77 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(0, loaded.overlay_width)
         self.assertEqual(4320, loaded.overlay_height)
         self.assertEqual(240, loaded.overlay_fps)
+
+    def test_default_candidate_thresholds_are_a_fresh_copy(self):
+        defaults = settings_module.DEFAULT_CANDIDATE_THRESHOLDS
+        first = AppSettings()
+        second = AppSettings()
+
+        self.assertEqual(defaults, first.candidate_thresholds)
+        first.candidate_thresholds["spin"] = 9.0
+
+        self.assertEqual(defaults["spin"], second.candidate_thresholds["spin"])
+        self.assertEqual(1.15, defaults["spin"])
+        self.assertIsInstance(first.candidate_thresholds["player_incident"], int)
+        self.assertIsInstance(first.candidate_thresholds["offtrack"], int)
+
+    def test_old_settings_file_gets_all_candidate_threshold_defaults(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            path.write_text(json.dumps({"pre_roll": 3.0}), encoding="utf-8")
+            loaded = SettingsStore(path).load()
+
+        defaults = settings_module.DEFAULT_CANDIDATE_THRESHOLDS
+        self.assertEqual(defaults, loaded.candidate_thresholds)
+        for key in (
+            "player_incident", "offtrack", "spin", "crash", "near_miss"
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(defaults[key], loaded.candidate_thresholds[key])
+
+    def test_partial_candidate_thresholds_keep_saved_keys_and_default_the_rest(self):
+        loaded = AppSettings.from_dict({
+            "candidate_thresholds": {
+                "spin": 2.5, "near_miss": 0.0001, "unknown_key": 99
+            }
+        })
+
+        expected = settings_module.DEFAULT_CANDIDATE_THRESHOLDS.copy()
+        expected.update({"spin": 2.5, "near_miss": 0.0001})
+        self.assertEqual(expected, loaded.candidate_thresholds)
+        self.assertNotIn("unknown_key", loaded.candidate_thresholds)
+
+        # A saved non-mapping value leaves every threshold at its default.
+        self.assertEqual(
+            settings_module.DEFAULT_CANDIDATE_THRESHOLDS,
+            AppSettings.from_dict({"candidate_thresholds": []}).candidate_thresholds,
+        )
+
+    def test_candidate_thresholds_clamp_invalid_and_out_of_range_values(self):
+        cases = [
+            ("player_incident", -5, 1),
+            ("player_incident", 999, 50),
+            ("player_incident", "bad", 1),
+            ("player_incident", None, 1),
+            ("offtrack", 0, 1),
+            ("offtrack", 999, 20),
+            ("offtrack", "bad", 1),
+            ("spin", 0, 0.1),
+            ("spin", 999, 10.0),
+            ("spin", "bad", 1.15),
+            ("crash", 0, 0.5),
+            ("crash", 999, 20.0),
+            ("crash", "bad", 3.0),
+            ("near_miss", 0, 0.000001),
+            ("near_miss", 1, 0.01),
+            ("near_miss", "bad", 0.00035),
+        ]
+        for key, raw, expected in cases:
+            with self.subTest(key=key, raw=raw):
+                loaded = AppSettings.from_dict(
+                    {"candidate_thresholds": {key: raw}}
+                )
+                self.assertEqual(expected, loaded.candidate_thresholds[key])
 
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:

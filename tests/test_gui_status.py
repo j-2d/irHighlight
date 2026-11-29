@@ -179,6 +179,7 @@ class StubWindow:
     _jump_error = MainWindow._jump_error
     _jump_finished = MainWindow._jump_finished
     _on_telemetry_sample = MainWindow._on_telemetry_sample
+    _new_detector = MainWindow._new_detector
     _selected_session_nums_for_scan = MainWindow._selected_session_nums_for_scan
     _selected_scan_session_nums = MainWindow._selected_scan_session_nums
     _discovery_ready = MainWindow._discovery_ready
@@ -223,6 +224,8 @@ class StubWindow:
         self.recorder = None
         self._official_scan_failed = False
         self._hint_scan_failed = False
+        self._current_settings = AppSettings()
+        self._driver_names = {}
         self._session_options = []
         self._session_checkboxes = {}
         self._scan_sessions_mode = "current"

@@ -11,10 +11,48 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
-from app.core.models import Incident
+from app.core.detector import SURFACE_OFF_TRACK, SURFACE_ON_TRACK
+from app.core.models import Incident, TelemetrySample
 from app.core.settings import AppSettings
 from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
+
+
+class _GuiSignal:
+    """Qt-style signal that records slots and can emit samples from a test."""
+
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
+
+
+class _FakeScanner:
+    """Scanner double exposing all signals a Replay marker/Candidate scan wires."""
+
+    def __init__(self, *args, **kwargs):
+        self.status = _GuiSignal()
+        self.incident_found = _GuiSignal()
+        self.progress = _GuiSignal()
+        self.error = _GuiSignal()
+        self.scan_complete = _GuiSignal()
+        self.finished_scan = _GuiSignal()
+        self.sample_ready = _GuiSignal()
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        return None
+
+    def isRunning(self):
+        return False
 
 
 class EventTableTests(unittest.TestCase):
@@ -67,6 +105,56 @@ class EventTableTests(unittest.TestCase):
         )
         values.update(overrides)
         return Incident(**values)
+
+    @staticmethod
+    def _threshold_values():
+        return {
+            "player_incident": ("threshold_player_incident", 2),
+            "offtrack": ("threshold_offtrack", 3),
+            "spin": ("threshold_spin", 2.25),
+            "crash": ("threshold_crash", 5.5),
+            "near_miss": ("threshold_nearmiss", 0.0002),
+        }
+
+    @staticmethod
+    def _telemetry(**overrides):
+        values = dict(
+            replay_time=100.0,
+            frame=6000,
+            frame_end=6000,
+            player_car_idx=3,
+            player_incidents=0,
+            player_track_surface=SURFACE_ON_TRACK,
+            speed_mps=30.0,
+            yaw_rate=0.0,
+            lat_accel=0.0,
+            long_accel=0.0,
+            car_track_surfaces=[SURFACE_ON_TRACK] * 4,
+            car_lap_dist_pct=[0.1, 0.2, 0.3, 0.4],
+            replay_session_num=0,
+            is_replay_playing=True,
+        )
+        values.update(overrides)
+        return TelemetrySample(**values)
+
+    @classmethod
+    def _candidate_sample(cls):
+        """One sample producing Spin, Off-track and Near-miss Candidates.
+
+        The three Candidates carry different car indexes so the table keeps
+        all three rows instead of collapsing them as repeats of one car.
+        """
+
+        return cls._telemetry(
+            replay_time=101.0,
+            frame=6060,
+            yaw_rate=1.4,
+            car_track_surfaces=[
+                SURFACE_ON_TRACK, SURFACE_ON_TRACK,
+                SURFACE_OFF_TRACK, SURFACE_ON_TRACK,
+            ],
+            car_lap_dist_pct=[0.5, 0.5001, 0.6, 0.7],
+        )
 
     def test_columns_show_driver_and_evidence_and_keep_event_ids(self):
         headers = [
@@ -627,13 +715,34 @@ class EventTableTests(unittest.TestCase):
 
     def test_applying_saved_settings_does_not_rewrite_the_settings_file(self):
         store = self.window.settings_store
-        store.save(AppSettings(event_name="Seeded", pre_roll=6.0))
+        seeded_thresholds = {
+            "player_incident": 4,
+            "offtrack": 5,
+            "spin": 3.5,
+            "crash": 7.0,
+            "near_miss": 0.0003,
+        }
+        store.save(AppSettings(
+            event_name="Seeded", pre_roll=6.0, candidate_thresholds=seeded_thresholds
+        ))
         before = store.path.read_text(encoding="utf-8")
 
-        self.window._apply_settings(AppSettings(event_name="In memory", pre_roll=1.0))
+        self.window._apply_settings(AppSettings(
+            event_name="In memory",
+            pre_roll=1.0,
+            candidate_thresholds={
+                "player_incident": 1,
+                "offtrack": 1,
+                "spin": 1.15,
+                "crash": 3.0,
+                "near_miss": 0.00035,
+            },
+        ))
 
         self.assertEqual(before, store.path.read_text(encoding="utf-8"))
-        self.assertEqual("Seeded", store.load().event_name)
+        loaded = store.load()
+        self.assertEqual("Seeded", loaded.event_name)
+        self.assertEqual(seeded_thresholds, loaded.candidate_thresholds)
 
     def test_ui_edit_preserves_settings_with_no_ui_control(self):
         self.window._apply_settings(AppSettings(
@@ -705,6 +814,44 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(8.5, reopened.pre.value())
         self.assertEqual(output_dir, reopened.output.text())
         self.assertFalse(reopened.chk_marker.isChecked())
+
+    def test_candidate_threshold_widgets_persist_immediately(self):
+        for key, (attribute, value) in self._threshold_values().items():
+            with self.subTest(key=key):
+                getattr(self.window, attribute).setValue(value)
+                loaded = self.window.settings_store.load()
+                self.assertEqual(value, loaded.candidate_thresholds[key])
+        # Autosave stays silent; an explicit save would announce itself.
+        self.assertNotIn("Settings saved to", self.window.log.toPlainText())
+
+    def test_reopened_window_shows_persisted_candidate_thresholds(self):
+        for _key, (attribute, value) in self._threshold_values().items():
+            getattr(self.window, attribute).setValue(value)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+
+        for key, (attribute, value) in self._threshold_values().items():
+            with self.subTest(key=key):
+                self.assertEqual(value, getattr(reopened, attribute).value())
+                self.assertEqual(value, reopened._settings_from_ui().candidate_thresholds[key])
+
+    def test_candidate_threshold_widgets_lock_during_a_recording_run(self):
+        controls = tuple(
+            getattr(self.window, attribute)
+            for attribute, _value in self._threshold_values().values()
+        )
+        self.assertTrue(all(control.isEnabled() for control in controls))
+
+        self.window._begin_activity("record")
+        try:
+            self.assertFalse(any(control.isEnabled() for control in controls))
+        finally:
+            self.window._finish_activity("record")
+
+        self.assertTrue(all(control.isEnabled() for control in controls))
 
     def test_session_checkbox_autosaves_and_locks_during_a_recording_run(self):
         self.window._session_options = [{
@@ -901,6 +1048,77 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(1234, captured["manual_start"].frame)
         self.assertEqual(1300, captured["manual_corner"].frame)
         self.assertTrue(captured["auto_detect"])
+
+    def _run_candidate_scan(self, samples):
+        """Feed samples through an explicit Find candidates scan."""
+
+        scanners = []
+
+        def scanner_factory(*args, **kwargs):
+            scanner = _FakeScanner(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        with patch.object(main_window_module, "TelemetryHintScanner", scanner_factory), \
+                patch.object(main_window_module, "_fetch_driver_names", return_value={}):
+            self.window._start_hint_scan()
+            scanner = scanners[0]
+            for sample in samples:
+                scanner.sample_ready.emit(sample)
+            self.window._hint_scan_finished()
+        return scanner
+
+    def _table_kinds(self):
+        return [
+            self.window.table.item(row, 4).text()
+            for row in range(self.window.table.rowCount())
+        ]
+
+    def test_replay_marker_scan_is_opt_in_for_candidates(self):
+        self.window._iracing_ready = True
+        marker = self._marker(time=1.0, frame=60, car_idx=3)
+        scanners = []
+
+        def marker_factory(*args, **kwargs):
+            scanner = _FakeScanner(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        with patch.object(main_window_module, "OfficialIncidentScanner", marker_factory), \
+                patch.object(main_window_module, "_fetch_driver_names", return_value={}):
+            self.window._start_official_scan()
+            marker_scanner = scanners[0]
+            marker_scanner.incident_found.emit(marker)
+            # Discovery never turns a marker scanner's telemetry samples into
+            # Candidates, even when that signal is exposed.
+            marker_scanner.sample_ready.emit(self._telemetry())
+            marker_scanner.sample_ready.emit(self._candidate_sample())
+            self.window._official_scan_complete(([marker], False))
+
+        self.assertEqual(["Replay incident marker"], self._table_kinds())
+
+        self._run_candidate_scan([self._telemetry(), self._candidate_sample()])
+        self.assertEqual(
+            {"Replay incident marker", "Spin", "Off-track", "Near-miss candidate"},
+            set(self._table_kinds()),
+        )
+
+    def test_spin_threshold_widget_suppresses_only_spin_candidates(self):
+        self.window._iracing_ready = True
+        self.window.threshold_spin.setValue(2.0)  # above the sample's 1.4 rad/s
+
+        self._run_candidate_scan([self._telemetry(), self._candidate_sample()])
+
+        kinds = self._table_kinds()
+        self.assertNotIn("Spin", kinds)
+        self.assertIn("Off-track", kinds)
+        self.assertIn("Near-miss candidate", kinds)
+        loaded = self.window.settings_store.load()
+        self.assertEqual(2.0, loaded.candidate_thresholds["spin"])
+        defaults = AppSettings().candidate_thresholds
+        for key in ("offtrack", "near_miss"):
+            with self.subTest(key=key):
+                self.assertEqual(defaults[key], loaded.candidate_thresholds[key])
 
 
 if __name__ == "__main__":
