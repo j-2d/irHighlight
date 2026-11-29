@@ -4,7 +4,7 @@ from bisect import bisect_right
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QBrush, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -91,6 +91,20 @@ class CollapsibleSection(QWidget):
         self.content.setLayout(layout)
 
 
+class StatusLabel(QLabel):
+    """A QLabel that publishes its authoritative text for observers.
+
+    PySide6's QLabel has no textChanged signal, so the hidden status label emits
+    one to keep the title-row connection icon in step with every handler.
+    """
+
+    textChanged = Signal(str)
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.textChanged.emit(text)
+
+
 def _fetch_driver_names(log=None) -> dict[int, str]:
     """Best-effort driver lookup for telemetry hints; never fail the scan."""
 
@@ -164,36 +178,73 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setSpacing(10)
 
+        title_row = QWidget()
+        title_row.setObjectName("titleRow")
+        title_layout = QHBoxLayout(title_row)
+        title_layout.setContentsMargins(0, 0, 0, 0)
         title = QLabel("irHighlights")
         title.setObjectName("title")
+        title_layout.addWidget(title)
+        title_layout.addStretch()
+        self.connection_icon = QLabel("○")
+        self.connection_icon.setObjectName("connectionIcon")
+        self.connection_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_layout.addWidget(self.connection_icon)
+        layout.addWidget(title_row)
+
         subtitle = QLabel(
             "Replay markers • optional candidates • native iRacing video capture"
         )
         subtitle.setObjectName("subtitle")
-        layout.addWidget(title)
         layout.addWidget(subtitle)
 
-        replay_box = QGroupBox("iRacing session")
-        replay_grid = QGridLayout(replay_box)
-        replay_note = QLabel(
-            "Open iRacing and load the replay before using this tool. "
-            "The recorder connects to the live iRacing session; it does not open replay files."
-        )
-        replay_note.setWordWrap(True)
+        settings_grid_host = QWidget()
+        settings_grid_host.setObjectName("settingsGrid")
+        settings_grid = QGridLayout(settings_grid_host)
+        settings_grid.setSpacing(10)
+
+        controls = QGroupBox("Controls")
+        controls.setObjectName("controlsSection")
+        controls_layout = QVBoxLayout(controls)
+        discovery_row = QHBoxLayout()
         self.preflight_btn = QPushButton("Check iRacing")
         self.preflight_btn.clicked.connect(self._start_preflight)
         self.scan_btn = QPushButton("Find replay markers")
         self.scan_btn.clicked.connect(self._start_official_scan)
-        replay_grid.addWidget(replay_note, 0, 0, 1, 4)
-        replay_grid.addWidget(self.preflight_btn, 1, 0)
-        replay_grid.addWidget(self.scan_btn, 1, 1)
-        self.connection_status = QLabel("Check iRacing before discovery or recording.")
+        self.hints_btn = QPushButton("Find candidates")
+        self.hints_btn.clicked.connect(self._start_hint_scan)
+        discovery_row.addWidget(self.preflight_btn)
+        discovery_row.addWidget(self.scan_btn)
+        discovery_row.addWidget(self.hints_btn)
+        discovery_row.addStretch()
+        controls_layout.addLayout(discovery_row)
+
+        # Authoritative status text stays available to handlers and tests; the
+        # title-row icon is the only visible connection indicator.
+        self.connection_status = StatusLabel("Check iRacing before discovery or recording.")
         self.connection_status.setObjectName("connectionStatus")
-        replay_grid.addWidget(self.connection_status, 1, 2, 1, 2)
-        layout.addWidget(replay_box)
+        self.connection_status.setHidden(True)
+        self.connection_status.textChanged.connect(self._refresh_connection_icon)
+        self._refresh_connection_icon(self.connection_status.text())
+        controls_layout.addWidget(self.connection_status)
+
+        action_host = QWidget()
+        action_host.setObjectName("actionGrid")
+        action_grid = QGridLayout(action_host)
+        self.jump_btn = QPushButton("Jump to selected event")
+        self.jump_btn.clicked.connect(self._jump_to_selected)
+        self.record_btn = QPushButton("Record selected native clips")
+        self.record_btn.clicked.connect(self._start_recording)
+        self.stop_btn = QPushButton("Stop safely")
+        self.stop_btn.clicked.connect(self._stop_all)
+        action_grid.addWidget(self.jump_btn, 0, 0)
+        action_grid.addWidget(self.record_btn, 0, 1)
+        action_grid.addWidget(self.stop_btn, 1, 0, 1, 2)
+        controls_layout.addWidget(action_host)
+        settings_grid.addWidget(controls, 0, 0)
 
         settings_box = QGroupBox("Recording settings")
-        settings_grid = QGridLayout(settings_box)
+        recording_grid = QGridLayout(settings_box)
         self.pre = QDoubleSpinBox()
         self.pre.setRange(0, 60)
         self.pre.setDecimals(1)
@@ -231,21 +282,21 @@ class MainWindow(QMainWindow):
         self._iracing_ready = False
         self._set_camera_group_options(self.camera_group_combo, 1)
 
-        settings_grid.addWidget(QLabel("Clip timing:"), 0, 0)
-        settings_grid.addWidget(self.pre, 0, 1)
-        settings_grid.addWidget(self.post, 0, 2)
-        settings_grid.addWidget(self.auto_camera, 0, 3)
-        settings_grid.addWidget(QLabel("Incident camera:"), 0, 4)
-        settings_grid.addWidget(self.camera_group_combo, 0, 5, 1, 2)
-        settings_grid.addWidget(QLabel("Cam #:"), 0, 7)
-        settings_grid.addWidget(self.camera_index, 0, 8)
-        settings_grid.addWidget(QLabel("Output:"), 1, 0)
-        settings_grid.addWidget(self.output, 1, 1, 1, 7)
-        settings_grid.addWidget(self.output_btn, 1, 8)
-        settings_grid.addWidget(QLabel("iRacing video folder:"), 2, 0)
-        settings_grid.addWidget(self.video_dir, 2, 1, 1, 7)
-        settings_grid.addWidget(self.video_btn, 2, 8)
-        layout.addWidget(settings_box)
+        recording_grid.addWidget(QLabel("Clip timing:"), 0, 0)
+        recording_grid.addWidget(self.pre, 0, 1)
+        recording_grid.addWidget(self.post, 0, 2)
+        recording_grid.addWidget(self.auto_camera, 0, 3)
+        recording_grid.addWidget(QLabel("Incident camera:"), 0, 4)
+        recording_grid.addWidget(self.camera_group_combo, 0, 5, 1, 2)
+        recording_grid.addWidget(QLabel("Cam #:"), 0, 7)
+        recording_grid.addWidget(self.camera_index, 0, 8)
+        recording_grid.addWidget(QLabel("Output:"), 1, 0)
+        recording_grid.addWidget(self.output, 1, 1, 1, 7)
+        recording_grid.addWidget(self.output_btn, 1, 8)
+        recording_grid.addWidget(QLabel("iRacing video folder:"), 2, 0)
+        recording_grid.addWidget(self.video_dir, 2, 1, 1, 7)
+        recording_grid.addWidget(self.video_btn, 2, 8)
+        settings_grid.addWidget(settings_box, 0, 1)
 
         race_box = QGroupBox()
         race_grid = QGridLayout(race_box)
@@ -288,7 +339,7 @@ class MainWindow(QMainWindow):
         race_grid.addWidget(self.race_start_status, 3, 0, 1, 5)
         self.race_start_section = CollapsibleSection("Race start clip", expanded=False)
         self.race_start_section.setContentLayout(race_grid)
-        layout.addWidget(self.race_start_section)
+        settings_grid.addWidget(self.race_start_section, 1, 1)
 
         overlay_box = QGroupBox()
         overlay_grid = QGridLayout(overlay_box)
@@ -402,7 +453,8 @@ class MainWindow(QMainWindow):
             "Overlay (titles, intro and leaderboard)", expanded=False
         )
         self.overlay_section.setContentLayout(overlay_grid)
-        layout.addWidget(self.overlay_section)
+        settings_grid.addWidget(self.overlay_section, 2, 1)
+        layout.addWidget(settings_grid_host)
         # Kept outside the collapsed Overlay section so the diagnostic promise
         # is always visible, even when Overlays are not expanded.
         layout.addWidget(self.native_only_note)
@@ -446,7 +498,7 @@ class MainWindow(QMainWindow):
         sessions_note.setWordWrap(True)
         sessions_note.setObjectName("detectedTrack")
         sessions_layout.addWidget(sessions_note)
-        layout.addWidget(sessions_box)
+        settings_grid.addWidget(sessions_box, 1, 0)
 
         filters_box = QGroupBox(
             "Event sources (inclusion defaults for newly discovered Events)"
@@ -471,9 +523,6 @@ class MainWindow(QMainWindow):
         for checkbox in self.filter_checkboxes.values():
             filters_layout.addWidget(checkbox)
         filters_layout.addStretch()
-        self.hints_btn = QPushButton("Find candidates")
-        self.hints_btn.clicked.connect(self._start_hint_scan)
-        filters_layout.addWidget(self.hints_btn)
         layout.addWidget(filters_box)
 
         thresholds_box = QGroupBox("Candidate thresholds")
@@ -520,7 +569,7 @@ class MainWindow(QMainWindow):
         thresholds_grid.addWidget(self.threshold_crash, 1, 3)
         thresholds_grid.addWidget(QLabel("Near-miss lap gap:"), 2, 0)
         thresholds_grid.addWidget(self.threshold_nearmiss, 2, 1)
-        layout.addWidget(thresholds_box)
+        settings_grid.addWidget(thresholds_box, 2, 0)
 
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
@@ -545,19 +594,6 @@ class MainWindow(QMainWindow):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table, 2)
-
-        actions = QHBoxLayout()
-        self.jump_btn = QPushButton("Jump to selected event")
-        self.jump_btn.clicked.connect(self._jump_to_selected)
-        self.record_btn = QPushButton("Record selected native clips")
-        self.record_btn.clicked.connect(self._start_recording)
-        self.stop_btn = QPushButton("Stop safely")
-        self.stop_btn.clicked.connect(self._stop_all)
-        actions.addWidget(self.jump_btn)
-        actions.addWidget(self.record_btn)
-        actions.addWidget(self.stop_btn)
-        actions.addStretch()
-        layout.addLayout(actions)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -679,6 +715,36 @@ class MainWindow(QMainWindow):
             combo.currentIndexChanged.connect(self._queue_save_settings)
             combo.activated.connect(self._queue_save_settings)
             combo.editTextChanged.connect(self._queue_save_settings)
+
+    def _refresh_connection_icon(self, text: str) -> None:
+        """Mirror the authoritative status text in the title-row icon."""
+
+        status = str(text).strip()
+        lowered = status.casefold()
+        if any(word in lowered for word in ("unavailable", "failed", "could not")):
+            state, glyph, color = "unavailable", "✕", "#e06c75"
+        elif any(word in lowered for word in (
+            "checking", "finding", "scanning", "detecting", "seeking", "recording native",
+        )):
+            state, glyph, color = "checking", "◌", "#e9bd62"
+        elif any(word in lowered for word in (
+            "connected", "ready", "complete", "loaded", "stopped safely",
+        )):
+            state, glyph, color = "connected", "●", "#7fd6a0"
+        else:
+            state, glyph, color = "not connected", "○", "#9aa4b2"
+        if status == "Check iRacing before discovery or recording.":
+            tooltip = "Not connected — check iRacing before discovery or recording."
+        else:
+            tooltip = status or "Connection status unavailable."
+        self.connection_icon.setText(glyph)
+        self.connection_icon.setToolTip(tooltip)
+        self.connection_icon.setAccessibleName(
+            f"iRacing connection status: {state} — {status}"
+        )
+        self.connection_icon.setStyleSheet(
+            f"QLabel#connectionIcon {{ color: {color}; }}"
+        )
 
     def _apply_settings(self, settings: AppSettings) -> None:
         self._loading_settings = True
@@ -1550,6 +1616,8 @@ class MainWindow(QMainWindow):
         checkbox.stateChanged.connect(
             lambda state, current=event: setattr(current, "include", bool(state))
         )
+        # Include is the Recording run's selection; keep Record in sync with it.
+        checkbox.stateChanged.connect(self._update_controls)
         self.table.setCellWidget(row, 0, checkbox)
 
         frame_item = QTableWidgetItem(f"{event.frame:,}" if event.frame is not None else "Approx.")
@@ -1856,7 +1924,7 @@ class MainWindow(QMainWindow):
     def _update_controls(self) -> None:
         busy = self._activity is not None
         recording = self._activity == "record"
-        has_events = bool(self.incidents)
+        has_included_events = any(event.include for event in self.incidents)
         ready = self._discovery_ready()
         # A Recording run uses the settings captured at its start; edits during
         # the run are locked out and restored when the run finishes.
@@ -1875,8 +1943,8 @@ class MainWindow(QMainWindow):
         self.clear_race_marks_btn.setEnabled(not busy and ready)
         self.refresh_cameras_btn.setEnabled(not busy and ready)
         self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
-        self.record_btn.setEnabled(not busy and ready and has_events)
-        self.stop_btn.setEnabled(busy)
+        self.record_btn.setEnabled(not busy and ready and has_included_events)
+        self.stop_btn.setEnabled(recording)
 
     def _stop_all(self) -> None:
         if self.scanner and self.scanner.isRunning():
