@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .event_identity import PROVENANCE_CANDIDATE, make_event_id
 from .models import TelemetrySample, Incident
+from .settings import DEFAULT_CANDIDATE_THRESHOLDS
 
 def _trk_loc_value(name: str, fallback: int) -> int:
     """Read an irsdk_TrkLoc constant, falling back when pyirsdk is unavailable."""
@@ -36,11 +37,26 @@ def _candidate_discriminator(car_idx: int | None, car_idx_b: int | None) -> str:
 class IncidentDetector:
     """Conservative candidate detector. Every generated event should be reviewed."""
 
-    def __init__(self, driver_names: dict[int, str] | None = None):
+    def __init__(
+        self,
+        driver_names: dict[int, str] | None = None,
+        thresholds: dict[str, float | int] | None = None,
+    ):
         self.previous: TelemetrySample | None = None
         self.events: list[Incident] = []
         self.last_event_by_key: dict[str, float] = {}
         self.driver_names = dict(driver_names or {})
+        # Merge supplied limits over the defaults; missing kinds keep their
+        # default behaviour. Thresholds never enter Event identity.
+        self.thresholds = DEFAULT_CANDIDATE_THRESHOLDS.copy()
+        if thresholds:
+            for key, value in thresholds.items():
+                if key in self.thresholds:
+                    self.thresholds[key] = value
+        # Consecutive off-track samples per car, and the cars that already
+        # produced a Candidate for the current off-track episode.
+        self._offtrack_samples: dict[int, int] = {}
+        self._offtrack_reported: set[int] = set()
 
     def _add(self, sample, kind, severity, description, car_idx=None, cooldown=4.0,
              source="Telemetry heuristic", car_idx_b: int | None = None):
@@ -72,32 +88,43 @@ class IncidentDetector:
         p = self.previous
         if p is not None:
             # This is the player's running incident counter, not a session-wide
-            # incident event log. The primary scanner uses replay markers for
-            # official replay incidents.
-            if s.player_incidents > p.player_incidents:
+            # incident log. Replay markers come from the Replay marker scan.
+            if (s.player_incidents - p.player_incidents
+                    >= self.thresholds["player_incident"]):
                 self._add(s, "Player incident count", "High",
                            f"Player incident count increased {p.player_incidents} → {s.player_incidents}",
                            s.player_car_idx, cooldown=1.0, source="Player telemetry")
 
-            # Off-track transitions for any car whose per-car surface array is populated.
+            # Any car whose per-car surface array is populated can produce an
+            # Off-track Candidate once it reaches the consecutive-sample limit.
+            # Pit-stall entry is a different surface value and resets the count.
             for idx, surface in enumerate(s.car_track_surfaces):
-                old = p.car_track_surfaces[idx] if idx < len(p.car_track_surfaces) else None
-                if surface == SURFACE_OFF_TRACK and old != SURFACE_OFF_TRACK:
+                if surface != SURFACE_OFF_TRACK:
+                    self._offtrack_samples.pop(idx, None)
+                    self._offtrack_reported.discard(idx)
+                    continue
+                count = self._offtrack_samples.get(idx, 0) + 1
+                self._offtrack_samples[idx] = count
+                if (count >= self.thresholds["offtrack"]
+                        and idx not in self._offtrack_reported):
                     self._add(s, "Off-track", "Low", "Car left the racing surface", idx, cooldown=8.0)
+                    self._offtrack_reported.add(idx)
 
             # Player-only dynamic channels: only infer spin when moving at racing speed.
-            if s.speed_mps > 12.0 and abs(s.yaw_rate) > 1.15 and abs(p.yaw_rate) <= 1.15:
+            spin_threshold = self.thresholds["spin"]
+            if (s.speed_mps > 12.0 and abs(s.yaw_rate) > spin_threshold
+                    and abs(p.yaw_rate) <= spin_threshold):
                 self._add(s, "Spin", "Medium", f"High yaw rate ({s.yaw_rate:.2f} rad/s)",
                           s.player_car_idx, cooldown=12.0)
 
-            # Hard longitudinal/lateral acceleration is a crash/contact candidate, not proof.
+            # Hard longitudinal/lateral acceleration is a possible crash Candidate, not proof.
             peak_g = max(abs(s.lat_accel), abs(s.long_accel)) / 9.80665
-            if s.speed_mps > 8.0 and peak_g >= 3.0:
+            if s.speed_mps > 8.0 and peak_g >= self.thresholds["crash"]:
                 self._add(s, "Possible crash", "High", f"Acceleration spike ({peak_g:.1f} g)",
                           s.player_car_idx, cooldown=8.0)
 
-            # Close longitudinal lap-distance gaps are only a proximity hint. No lateral
-            # separation is available here, so avoid calling these confirmed near misses.
+            # Close longitudinal lap-distance gaps are only a proximity Candidate.
+            # No lateral separation is available here, so avoid claiming a confirmed near miss.
             pct = s.car_lap_dist_pct
             active = [i for i, v in enumerate(pct) if isinstance(v, (int, float)) and v >= 0]
             close_pair = None
@@ -105,7 +132,7 @@ class IncidentDetector:
                 for b in active[pos + 1:]:
                     gap = abs(pct[a] - pct[b])
                     gap = min(gap, 1.0 - gap)
-                    if 0 < gap < 0.00035:
+                    if 0 < gap < self.thresholds["near_miss"]:
                         close_pair = (a, b, gap)
                         break
                 if close_pair:

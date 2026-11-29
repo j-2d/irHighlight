@@ -27,6 +27,27 @@ def default_output_dir() -> Path:
     return Path(os.environ.get("USERPROFILE", Path.home())) / "OneDrive" / "Videos" / "irHighlights"
 
 
+# Per-kind Candidate thresholds. Short keys match the ``filters`` keys so a
+# saved settings file can describe a source and its limit together.
+DEFAULT_CANDIDATE_THRESHOLDS: dict[str, float | int] = {
+    "player_incident": 1,
+    "offtrack": 1,
+    "spin": 1.15,
+    "crash": 3.0,
+    "near_miss": 0.00035,
+}
+
+CANDIDATE_THRESHOLD_LIMITS: dict[str, tuple[float | int, float | int]] = {
+    "player_incident": (1, 50),
+    "offtrack": (1, 20),
+    "spin": (0.1, 10.0),
+    "crash": (0.5, 20.0),
+    "near_miss": (0.000001, 0.01),
+}
+
+CANDIDATE_THRESHOLD_INTEGER_KEYS: set[str] = {"player_incident", "offtrack"}
+
+
 def same_path(first: Path | str, second: Path | str) -> bool:
     """Compare paths case-insensitively on Windows without requiring existence."""
 
@@ -136,11 +157,16 @@ class AppSettings:
         "offtrack": True,
         "near_miss": False,
     })
-    # Session scope for official marker scans and optional telemetry hints.
+    # Session scope for Replay marker scans and optional Candidate scans.
     # "current" selects the current Replay Session; "all" selects all;
     # "custom" restores scan_session_nums against currently available sessions.
     scan_sessions_mode: str = "current"
     scan_session_nums: list[int] = field(default_factory=list)
+    # Opt-in limits for each Candidate kind; every AppSettings() gets its own
+    # copy so editing one instance cannot change another's defaults.
+    candidate_thresholds: dict[str, float | int] = field(
+        default_factory=lambda: DEFAULT_CANDIDATE_THRESHOLDS.copy()
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -148,9 +174,19 @@ class AppSettings:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "AppSettings":
         defaults = cls()
-        def number(name: str, default: float, minimum: float, maximum: float, integer: bool = False):
+        def number(
+            name: str,
+            default: float,
+            minimum: float,
+            maximum: float,
+            integer: bool = False,
+            source: dict[str, Any] | None = None,
+        ):
+            # ``source`` is the nested Candidate threshold mapping when set;
+            # otherwise it is the top-level saved settings mapping.
+            payload = value if source is None else source
             try:
-                parsed = int(value[name]) if integer else float(value[name])
+                parsed = int(payload[name]) if integer else float(payload[name])
                 return max(minimum, min(maximum, parsed))
             except (KeyError, TypeError, ValueError):
                 return default
@@ -244,7 +280,23 @@ class AppSettings:
             for key, raw in value["filters"].items():
                 if str(key) in defaults.filters:
                     filters[str(key)] = bool(raw)
-        return cls(**known, filters=filters)
+
+        # Merge key-by-key: an older file missing some or all Candidate
+        # thresholds keeps the default for each missing/invalid key.
+        candidate_thresholds = defaults.candidate_thresholds.copy()
+        saved_thresholds = value.get("candidate_thresholds")
+        if isinstance(saved_thresholds, dict):
+            for key, default in candidate_thresholds.items():
+                minimum, maximum = CANDIDATE_THRESHOLD_LIMITS[key]
+                candidate_thresholds[key] = number(
+                    key,
+                    default,
+                    minimum,
+                    maximum,
+                    integer=key in CANDIDATE_THRESHOLD_INTEGER_KEYS,
+                    source=saved_thresholds,
+                )
+        return cls(**known, filters=filters, candidate_thresholds=candidate_thresholds)
 
 
 class SettingsStore:
