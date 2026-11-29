@@ -267,6 +267,64 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Alice, Bob", self.window.table.item(0, 3).text())
         self.assertEqual("Recorded", self.window.table.item(0, 8).text())
 
+    def test_event_done_updates_each_event_status_independently_of_run_failure(self):
+        recorded = self._marker(driver_names=["Alice", "Bob"], frame=600)
+        failed = self._hint(frame=1_200, time=20.0, car_idx=4, driver_name="Bob")
+        self.window._add_event(recorded)
+        self.window._add_event(failed)
+        recorded_row = self.window._row_by_event_id[recorded.event_id]
+        failed_row = self.window._row_by_event_id[failed.event_id]
+        drivers = [
+            self.window.table.item(recorded_row, 3).text(),
+            self.window.table.item(failed_row, 3).text(),
+        ]
+
+        class FakeRecorder:
+            """Recorder double whose event_done signal can be driven by the test."""
+
+            def __init__(self, *args, **kwargs):
+                self.status = _GuiSignal()
+                self.progress = _GuiSignal()
+                self.event_done = _GuiSignal()
+                self.error = _GuiSignal()
+                self.done = _GuiSignal()
+                self.cancelled = _GuiSignal()
+                self.finished = _GuiSignal()
+
+            def start(self):
+                return None
+
+            def stop(self):
+                return None
+
+            def isRunning(self):
+                return False
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", FakeRecorder):
+            self.window._start_recording()
+        try:
+            recorder = self.window.recorder
+            recorded.recording_status = "Recorded"
+            recorder.event_done.emit(recorded)
+            failed.recording_status = "Failed"
+            recorder.event_done.emit(failed)
+            self.window._record_status(
+                "Overlay presentation failed; no Final video was created."
+            )
+
+            self.assertEqual("Recorded", self.window.table.item(recorded_row, 8).text())
+            self.assertEqual("Failed", self.window.table.item(failed_row, 8).text())
+            self.assertEqual(
+                "Recording failed • no Final video", self.window.connection_status.text()
+            )
+            self.assertEqual(drivers, [
+                self.window.table.item(recorded_row, 3).text(),
+                self.window.table.item(failed_row, 3).text(),
+            ])
+        finally:
+            self.window._finish_activity("record")
+
     def test_blank_driver_names_show_an_empty_editable_cell(self):
         self.window._add_event(self._marker(driver_name=""))
         self.assertEqual("", self.window.table.item(0, 3).text())
@@ -387,6 +445,7 @@ class EventTableTests(unittest.TestCase):
             ("No native file detected", "#e5c07b"),
             ("Failed", "#e06c75"),
             ("Cancelled", "#e06c75"),
+            ("Stopped", "#e06c75"),
             ("Recording", "#61afef"),
             ("Pending", "#61afef"),
             ("Unknown status", None),

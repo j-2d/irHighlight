@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from app.core.detector import IncidentDetector
 from app.core.event_identity import provenance_label
-from app.core.models import Incident
+from app.core.models import Incident, replay_order_key
 from app.core.recorder import NativeRecorder
 from app.core.sdk_client import (
     IRacingGateway,
@@ -1496,22 +1496,9 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _event_order_key(event: Incident) -> tuple[int, int]:
-        """Replay position used to keep incidents in chronological order.
+        """Replay position shared with the recorder (see ``replay_order_key``)."""
 
-        Events are expected to be discovered in replay order, but a scan can
-        finish after another one has already added later events (for example,
-        adding the race start after finding telemetry hints). Ordering by
-        session and frame keeps those late arrivals in their true position.
-        Events without a frame (saved by the pre-frame MVP) fall back to a
-        frame derived from session time, matching the recorder's seek logic.
-        An unknown session is treated as session 0 rather than sorted ahead
-        of every known session.
-        """
-
-        session = int(event.session_num or 0)
-        frame = (max(0, int(event.frame)) if event.frame is not None
-                 else max(0, round(event.time * 60)))
-        return session, frame
+        return replay_order_key(event)
 
     @staticmethod
     def _provenance_text(event: Incident) -> str:
@@ -1629,7 +1616,7 @@ class MainWindow(QMainWindow):
             return QColor("#98c379")
         if value.startswith("recorded ("):
             return QColor("#e5c07b")
-        if value in {"failed", "cancelled"}:
+        if value in {"failed", "cancelled", "stopped"}:
             return QColor("#e06c75")
         if value in {"no native file detected"}:
             return QColor("#e5c07b")
@@ -1785,7 +1772,11 @@ class MainWindow(QMainWindow):
     def _record_error(self, message: str) -> None:
         self._record_failed = True
         self.connection_status.setText("Recording failed")
-        self._show_error(message)
+        # The status log is authoritative even for a run that fails before any
+        # stage reports status. Log once here and show the same text in the
+        # dialog; _show_error() would log it a second time.
+        self._log("ERROR: " + message)
+        QMessageBox.warning(self, "irHighlights", message)
 
     def _open_path(self, path: str) -> None:
         if not path:
@@ -1805,7 +1796,11 @@ class MainWindow(QMainWindow):
             self.connection_status.setText("Recording complete • Final video")
         self._log(message)
         self._finish_activity("record")
-        self._open_path(path)
+        # Only a Final video is opened automatically. Native-only mode is a
+        # diagnostic run with no Final video, so it leaves the Combined video
+        # in place without presenting it (ADR 0002).
+        if getattr(self, "_record_output_mode", "overlays") == "overlays":
+            self._open_path(path)
         QMessageBox.information(self, "Recording finished", message)
 
     def _record_cancelled(self, path: str) -> None:
@@ -1814,19 +1809,27 @@ class MainWindow(QMainWindow):
             self.connection_status.setText("Recording failed • no Final video")
             self._log("Recording stopped with a failed stage. Preserved output: " + path)
         else:
-            self.connection_status.setText("Recording cancelled")
-            self._log("Recording cancelled. Preserved output: " + path)
+            self.connection_status.setText("Recording stopped safely")
+            self._log("Recording stopped safely. Preserved output: " + path)
         self._finish_activity("record")
-        self._open_path(path)
+        # The preserved output may be a Combined video or just a folder. Only
+        # an actual Final video from a successful Overlay stage is presented.
+        recorder = getattr(self, "recorder", None)
+        final_output = getattr(recorder, "final_output", None)
+        if (
+            getattr(self, "_record_output_mode", "overlays") == "overlays"
+            and final_output
+        ):
+            self._open_path(str(final_output))
         target = Path(path)
         if failed_stage:
             title = "Recording failed"
             message = f"A promised output stage failed. Preserved output:\n{path}"
         elif target.is_file():
-            title = "Recording cancelled"
+            title = "Recording stopped safely"
             message = f"Video saved to:\n{path}"
         else:
-            title = "Recording cancelled"
+            title = "Recording stopped safely"
             message = f"Completed clips were preserved in:\n{path}"
         QMessageBox.information(self, title, message)
 
