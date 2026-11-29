@@ -235,6 +235,10 @@ class StubWindow:
         self._scan_session_nums = []
         self._current_replay_session_num = None
         self._iracing_ready = False
+        self._connection_state = "not_connected"
+
+    def _set_connection_state(self, state):
+        self._connection_state = state
 
     def _save_settings(self, announce=True):
         return None
@@ -446,6 +450,26 @@ class ScanStatusTests(unittest.TestCase):
 
         worker.checked.emit({"track_name": "", "connected": True, "session_num": 2})
         self.assertEqual("Detected: —", window.detected_track.text)
+
+    def test_preflight_handlers_set_the_authoritative_connection_state(self):
+        window = StubWindow()
+        window._update_controls = lambda: None
+        self.assertEqual("not_connected", window._connection_state)
+
+        worker = FakePreflightWorker()
+        with patch.object(main_window_module, "PreflightWorker", lambda *args, **kwargs: worker):
+            window._start_preflight()
+        self.assertEqual("checking", window._connection_state)
+        self.assertFalse(window._iracing_ready)
+
+        worker.checked.emit({"connected": True, "replay_loaded": True})
+        self.assertEqual("connected", window._connection_state)
+        self.assertTrue(window._iracing_ready)
+        self.assertEqual("iRacing connected • replay loaded", window.connection_status.text)
+
+        window._preflight_error("SDK unavailable")
+        self.assertEqual("unavailable", window._connection_state)
+        self.assertFalse(window._iracing_ready)
 
     def test_overlay_presentation_failure_status_is_logged_and_fails_the_run(self):
         window = StubWindow()

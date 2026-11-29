@@ -89,6 +89,45 @@ class DomainDocumentationTests(unittest.TestCase):
             with self.subTest(term=avoided):
                 self.assertNotIn(avoided, prose)
 
+    def test_readme_workflow_describes_controls_and_title_connection_icon(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertIn("controls", folded)
+        self.assertIn("check iracing", folded)
+        self.assertIn("connection icon", folded)
+        self.assertIn("title", folded)
+        self.assertIn("record selected native clips", folded)
+        self.assertIn("stop safely", folded)
+
+    def test_readme_workflow_describes_inline_advanced_options_and_persisted_view_state(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        self.assertIn("advanced options", workflow.casefold())
+        self.assertIn("race start clip", workflow.casefold())
+
+        settings_section = self.readme.split("## Settings and safety", 1)[1]
+        folded = settings_section.casefold()
+        self.assertIn("advanced options", folded)
+        self.assertIn("view state", folded)
+        self.assertIn("recording run", folded)
+
+    def test_readme_advanced_strip_claim_is_limited_to_two_sections(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertNotIn("each section ends in an inline advanced options strip", folded)
+        self.assertIn(
+            "only candidate thresholds and overlay end in an inline advanced options strip",
+            folded,
+        )
+
+    def test_readme_workflow_describes_retroactive_review_filters(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertIn("review filters", folded)
+        self.assertIn("include", folded)
+        self.assertIn("dimmed", folded)
+        self.assertIn("does not change what discovery produces", folded)
+        self.assertNotIn("source toggle", self.readme_folded)
+
     def test_agent_docs_reference_the_glossary_and_the_adrs(self):
         agent_docs = _read("AGENTS.md") + _read("docs/agents/domain.md")
         self.assertIn("GLOSSARY.md", agent_docs)

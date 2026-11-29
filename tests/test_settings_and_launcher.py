@@ -120,6 +120,47 @@ class SettingsStoreTests(unittest.TestCase):
 
                 self.assertEqual(AppSettings().to_dict(), loaded.to_dict())
 
+    def test_old_settings_files_load_both_advanced_view_states_collapsed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            path.write_text(json.dumps({"pre_roll": 3.0}), encoding="utf-8")
+            loaded = SettingsStore(path).load()
+
+        self.assertFalse(loaded.candidate_advanced_expanded)
+        self.assertFalse(loaded.overlay_advanced_expanded)
+
+    def test_partial_advanced_view_states_load_saved_field_and_default_the_rest(self):
+        candidate_only = AppSettings.from_dict({"candidate_advanced_expanded": True})
+        self.assertTrue(candidate_only.candidate_advanced_expanded)
+        self.assertFalse(candidate_only.overlay_advanced_expanded)
+
+        overlay_only = AppSettings.from_dict({"overlay_advanced_expanded": True})
+        self.assertFalse(overlay_only.candidate_advanced_expanded)
+        self.assertTrue(overlay_only.overlay_advanced_expanded)
+
+        invalid_values = AppSettings.from_dict({
+            "candidate_advanced_expanded": "yes",
+            "overlay_advanced_expanded": 1,
+        })
+        self.assertFalse(invalid_values.candidate_advanced_expanded)
+        self.assertFalse(invalid_values.overlay_advanced_expanded)
+
+    def test_both_advanced_view_states_are_written_to_the_settings_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            store = SettingsStore(path)
+            store.save(AppSettings(
+                candidate_advanced_expanded=True,
+                overlay_advanced_expanded=True,
+            ))
+
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(raw["candidate_advanced_expanded"])
+            self.assertTrue(raw["overlay_advanced_expanded"])
+            loaded = store.load()
+            self.assertTrue(loaded.candidate_advanced_expanded)
+            self.assertTrue(loaded.overlay_advanced_expanded)
+
     def test_old_settings_json_gets_overlay_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
