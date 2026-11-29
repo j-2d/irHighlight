@@ -85,7 +85,7 @@ python packaging/build_exe.py
 
 Hand out the whole `dist\irHighlights` folder (including its `_internal\` subfolder) and run `dist\irHighlights\irHighlights.exe`. Recipients do not need Python, PySide6, or FFmpeg installed, but they still need iRacing installed and running with the replay loaded, native video capture enabled, and shared-memory telemetry enabled. The folder includes `README.txt`, `THIRD_PARTY_NOTICES.md`, license texts in `licenses\`, and (when FFmpeg is bundled) `FFmpeg-SOURCE-OFFER.txt`.
 
-The **Build Windows exe** GitHub Actions workflow runs the tests and builds the zip only when a new commit is pushed to `main`, publishing it as an Actions artifact. CI builds use `--no-ffmpeg`, so install FFmpeg separately (or put `ffmpeg.exe` beside the exe) to assemble a Combined video.
+The **Build Windows exe** GitHub Actions workflow has two jobs. `Run tests` runs `python -m unittest discover -s tests` on every PR to `main` and on every push to `main`; PRs must have this check green before they can merge, and `main` is PR-only. `Build Windows standalone app` waits for `Run tests` and builds the zip only on pushes to `main`, publishing it as an Actions artifact. The tests are hermetic: recorder tests patch their FFmpeg lookup instead of relying on a host install. CI builds use `--no-ffmpeg`, so install FFmpeg separately (or put `ffmpeg.exe` beside the exe) to assemble a Combined video. See [ADR 0005](docs/adr/0005-public-repo-required-checks.md) for why the repository is public and how the required check is enforced.
 
 ## Normal workflow
 
