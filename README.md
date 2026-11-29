@@ -37,7 +37,7 @@ Each Event shows the replay frame, time, driver, Event kind, Provenance, Severit
 
 ![Event review table](docs/media/event-review.png)
 
-Every pull request must include a screenshot or GIF in the **Demo** section of `.github/pull_request_template.md`: UI changes show the visible change, and other changes show the resulting output or artifact. Attach it with `gh pr create --attach` or `gh pr edit <number> --attach`; do not leave the placeholder image in the PR body.
+Every pull request must include a screenshot or GIF in the **Demo** section of `.github/pull_request_template.md`: UI changes show the visible change, and other changes show the resulting output or artifact. Never capture a Qt GUI with `QT_QPA_PLATFORM=offscreen` — that plugin has no font database here and renders text as empty boxes. Use `python docs/media/capture_widget.py --out demo.png` (optionally `--title "Candidate thresholds"`) and confirm readable text with `powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 -Path demo.png -Expected "irHighlights"` before attaching it with `gh pr create --attach` or `gh pr edit <number> --attach`. Do not leave the placeholder image in the PR body.
 
 ## Important limitations
 
