@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -100,7 +101,7 @@ def _fetch_driver_names(log=None) -> dict[int, str]:
     except Exception as exc:
         if log is not None:
             try:
-                log(f"Driver names unavailable for telemetry hints: {exc}")
+                log(f"Driver names unavailable for candidate scan: {exc}")
             except Exception:
                 pass
         return {}
@@ -129,6 +130,10 @@ class MainWindow(QMainWindow):
         self._hint_scan_failed = False
         self._updating_table = False
         self._driver_names: dict[int, str] = {}
+        # Programmatic widget updates in _apply_settings must not be saved.
+        self._loading_settings = False
+        self._save_error_reported = False
+        self._current_settings = self.settings_store.load()
 
         self.preflight_worker: PreflightWorker | None = None
         self.scanner: OfficialIncidentScanner | None = None
@@ -140,7 +145,7 @@ class MainWindow(QMainWindow):
         self._manual_race_corner: ManualRaceCorner | None = None
 
         self._build_ui()
-        self._apply_settings(self.settings_store.load())
+        self._apply_settings(self._current_settings)
         self._update_controls()
         QTimer.singleShot(0, self._start_preflight)
 
@@ -153,7 +158,7 @@ class MainWindow(QMainWindow):
         title = QLabel("irHighlights")
         title.setObjectName("title")
         subtitle = QLabel(
-            "Official replay incident markers • optional telemetry hints • native iRacing video capture"
+            "Replay markers • optional candidates • native iRacing video capture"
         )
         subtitle.setObjectName("subtitle")
         layout.addWidget(title)
@@ -168,7 +173,7 @@ class MainWindow(QMainWindow):
         replay_note.setWordWrap(True)
         self.preflight_btn = QPushButton("Check iRacing")
         self.preflight_btn.clicked.connect(self._start_preflight)
-        self.scan_btn = QPushButton("Find official incidents")
+        self.scan_btn = QPushButton("Find replay markers")
         self.scan_btn.clicked.connect(self._start_official_scan)
         replay_grid.addWidget(replay_note, 0, 0, 1, 4)
         replay_grid.addWidget(self.preflight_btn, 1, 0)
@@ -178,7 +183,7 @@ class MainWindow(QMainWindow):
         replay_grid.addWidget(self.connection_status, 1, 2, 1, 2)
         layout.addWidget(replay_box)
 
-        settings_box = QGroupBox("Highlight settings")
+        settings_box = QGroupBox("Recording settings")
         settings_grid = QGridLayout(settings_box)
         self.pre = QDoubleSpinBox()
         self.pre.setRange(0, 60)
@@ -189,11 +194,11 @@ class MainWindow(QMainWindow):
         self.post.setDecimals(1)
         self.post.setSuffix(" sec after")
         self.output = QLineEdit(str(default_output_dir()))
-        output_btn = QPushButton("Output folder…")
-        output_btn.clicked.connect(self._browse_output)
+        self.output_btn = QPushButton("Output folder…")
+        self.output_btn.clicked.connect(self._browse_output)
         self.video_dir = QLineEdit(str(default_video_dir()))
-        video_btn = QPushButton("Native video folder…")
-        video_btn.clicked.connect(self._browse_video_dir)
+        self.video_btn = QPushButton("Native video folder…")
+        self.video_btn.clicked.connect(self._browse_video_dir)
         self.auto_camera = QCheckBox("Use incident auto-shot camera")
         self.camera_group_combo = QComboBox()
         self.camera_group_combo.setEditable(True)
@@ -225,10 +230,10 @@ class MainWindow(QMainWindow):
         settings_grid.addWidget(self.camera_index, 0, 8)
         settings_grid.addWidget(QLabel("Output:"), 1, 0)
         settings_grid.addWidget(self.output, 1, 1, 1, 7)
-        settings_grid.addWidget(output_btn, 1, 8)
+        settings_grid.addWidget(self.output_btn, 1, 8)
         settings_grid.addWidget(QLabel("iRacing video folder:"), 2, 0)
         settings_grid.addWidget(self.video_dir, 2, 1, 1, 7)
-        settings_grid.addWidget(video_btn, 2, 8)
+        settings_grid.addWidget(self.video_btn, 2, 8)
         layout.addWidget(settings_box)
 
         race_box = QGroupBox()
@@ -306,8 +311,8 @@ class MainWindow(QMainWindow):
         self.overlay_font_family = QLineEdit("Arial")
         self.overlay_fonts_dir = QLineEdit()
         self.overlay_fonts_dir.setPlaceholderText("Empty uses the Windows Fonts folder")
-        font_dir_btn = QPushButton("Fonts folder…")
-        font_dir_btn.clicked.connect(self._browse_fonts_dir)
+        self.font_dir_btn = QPushButton("Fonts folder…")
+        self.font_dir_btn.clicked.connect(self._browse_fonts_dir)
         self.overlay_time_offset = QDoubleSpinBox()
         self.overlay_time_offset.setRange(-30, 30)
         self.overlay_time_offset.setDecimals(2)
@@ -320,7 +325,7 @@ class MainWindow(QMainWindow):
         self.overlay_fps.setRange(0, 240)
 
         self.broll_enabled.setToolTip(
-            "Records a separate replay pass in real time before the highlights; "
+            "Records a separate replay pass in real time before the selected Events; "
             "the pass adds the configured B-roll length (plus file flush time) to the run."
         )
         self.broll_camera_group.setToolTip("Camera group used for the B-roll pass (leader camera).")
@@ -336,7 +341,7 @@ class MainWindow(QMainWindow):
         for spinbox in (self.overlay_width, self.overlay_height, self.overlay_fps):
             spinbox.setToolTip("Fallback only when FFmpeg cannot read the native clip geometry.")
         overlay_grid.addWidget(self.overlay_enabled, 0, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("Event name:"), 1, 0)
+        overlay_grid.addWidget(QLabel("Video title"), 1, 0)
         overlay_grid.addWidget(self.event_name, 1, 1)
         overlay_grid.addWidget(self.detected_track, 1, 2)
         overlay_grid.addWidget(QLabel("Intro length:"), 2, 0)
@@ -359,7 +364,7 @@ class MainWindow(QMainWindow):
         overlay_grid.addWidget(self.overlay_font_family, 9, 1)
         overlay_grid.addWidget(QLabel("Fonts folder:"), 10, 0)
         overlay_grid.addWidget(self.overlay_fonts_dir, 10, 1)
-        overlay_grid.addWidget(font_dir_btn, 10, 2)
+        overlay_grid.addWidget(self.font_dir_btn, 10, 2)
         overlay_grid.addWidget(QLabel("Cue time offset:"), 11, 0)
         overlay_grid.addWidget(self.overlay_time_offset, 11, 1)
         overlay_grid.addWidget(QLabel("Fallback size:"), 12, 0)
@@ -406,7 +411,7 @@ class MainWindow(QMainWindow):
         sessions_layout.addWidget(self.sessions_container)
 
         sessions_note = QLabel(
-            "Applies to “Find official incidents” and “Find optional telemetry hints”."
+            "Applies to “Find replay markers” and “Find candidates”."
         )
         sessions_note.setWordWrap(True)
         sessions_note.setObjectName("detectedTrack")
@@ -417,11 +422,11 @@ class MainWindow(QMainWindow):
         filters_layout = QHBoxLayout(filters_box)
         self.chk_race_start = QCheckBox("Race start")
         self.chk_marker = QCheckBox("Replay markers")
-        self.chk_player_incident = QCheckBox("Player count changes")
-        self.chk_spin = QCheckBox("Spins")
-        self.chk_crash = QCheckBox("Crash candidates")
-        self.chk_offtrack = QCheckBox("Off-tracks")
-        self.chk_nearmiss = QCheckBox("Near misses")
+        self.chk_player_incident = QCheckBox("Player incident count")
+        self.chk_spin = QCheckBox("Spin")
+        self.chk_crash = QCheckBox("Possible crash")
+        self.chk_offtrack = QCheckBox("Off-track")
+        self.chk_nearmiss = QCheckBox("Near-miss candidate")
         self.filter_checkboxes = {
             "race_start": self.chk_race_start,
             "replay_marker": self.chk_marker,
@@ -437,7 +442,7 @@ class MainWindow(QMainWindow):
             )
             filters_layout.addWidget(checkbox)
         filters_layout.addStretch()
-        self.hints_btn = QPushButton("Find optional telemetry hints")
+        self.hints_btn = QPushButton("Find candidates")
         self.hints_btn.clicked.connect(self._start_hint_scan)
         filters_layout.addWidget(self.hints_btn)
         layout.addWidget(filters_box)
@@ -469,17 +474,14 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         self.jump_btn = QPushButton("Jump to selected event")
         self.jump_btn.clicked.connect(self._jump_to_selected)
-        self.record_btn = QPushButton("Record selected native highlights")
+        self.record_btn = QPushButton("Record selected native clips")
         self.record_btn.clicked.connect(self._start_recording)
         self.stop_btn = QPushButton("Stop safely")
         self.stop_btn.clicked.connect(self._stop_all)
-        self.save_btn = QPushButton("Save settings")
-        self.save_btn.clicked.connect(self._save_settings)
         actions.addWidget(self.jump_btn)
         actions.addWidget(self.record_btn)
         actions.addWidget(self.stop_btn)
         actions.addStretch()
-        actions.addWidget(self.save_btn)
         layout.addLayout(actions)
 
         self.progress = QProgressBar()
@@ -516,53 +518,141 @@ class MainWindow(QMainWindow):
             """
         )
 
-    def _apply_settings(self, settings: AppSettings) -> None:
-        self.pre.setValue(settings.pre_roll)
-        self.post.setValue(settings.post_roll)
-        self.output.setText(settings.output_dir)
-        self.video_dir.setText(settings.video_dir)
-        self.auto_camera.setChecked(settings.auto_camera)
-        self._camera_group_name = settings.camera_group_name
-        self._set_camera_group_options(
+        # Every widget that edits a setting is saved as soon as it changes.
+        # The workflow buttons have their own busy handling and are kept out.
+        self._settings_controls: list[QWidget] = [
+            self.pre,
+            self.post,
+            self.output,
+            self.output_btn,
+            self.video_dir,
+            self.video_btn,
+            self.auto_camera,
             self.camera_group_combo,
-            resolve_camera_group_number(self._camera_groups, self._camera_group_name, settings.camera_group),
-        )
-        self.camera_index.setValue(settings.camera_index)
-        self.race_start_enabled.setChecked(settings.race_start_enabled)
-        self.race_start_auto_detect.setChecked(settings.race_start_auto_detect)
-        self._set_camera_group_options(self.race_start_camera_combo, settings.race_start_camera_group)
-        self.race_start_camera_index.setValue(settings.race_start_camera_index)
-        self.overlay_enabled.setChecked(settings.overlay_enabled)
-        self.event_name.setText(settings.event_name)
-        self.intro_seconds.setValue(settings.intro_seconds)
-        self.broll_enabled.setChecked(settings.broll_enabled)
-        self.broll_camera_group.setValue(settings.broll_camera_group)
-        self.broll_camera_index.setValue(settings.broll_camera_index)
-        self.broll_start_frame.setValue(settings.broll_start_frame)
-        self.broll_seconds.setValue(settings.broll_seconds)
-        self.broll_time_offset.setValue(settings.broll_time_offset)
-        self.leaderboard_enabled.setChecked(settings.leaderboard_enabled)
-        self.leaderboard_rows.setValue(settings.leaderboard_rows)
-        self.overlay_font_family.setText(settings.overlay_font_family)
-        self.overlay_fonts_dir.setText(settings.overlay_fonts_dir)
-        self.overlay_time_offset.setValue(settings.overlay_time_offset)
-        self.overlay_width.setValue(settings.overlay_width)
-        self.overlay_height.setValue(settings.overlay_height)
-        self.overlay_fps.setValue(settings.overlay_fps)
-        filters = settings.filters
-        self.chk_race_start.setChecked(filters.get("race_start", True))
-        self.chk_marker.setChecked(filters.get("replay_marker", True))
-        self.chk_player_incident.setChecked(filters.get("player_incident", True))
-        self.chk_spin.setChecked(filters.get("spin", True))
-        self.chk_crash.setChecked(filters.get("crash", True))
-        self.chk_offtrack.setChecked(filters.get("offtrack", True))
-        self.chk_nearmiss.setChecked(filters.get("near_miss", False))
-        self._scan_sessions_mode = settings.scan_sessions_mode
-        self._scan_session_nums = list(settings.scan_session_nums)
-        self._rebuild_session_checkboxes()
+            self.camera_index,
+            self.race_start_enabled,
+            self.race_start_auto_detect,
+            self.race_start_camera_combo,
+            self.race_start_camera_index,
+            self.overlay_enabled,
+            self.event_name,
+            self.intro_seconds,
+            self.broll_enabled,
+            self.broll_camera_group,
+            self.broll_camera_index,
+            self.broll_start_frame,
+            self.broll_seconds,
+            self.broll_time_offset,
+            self.leaderboard_enabled,
+            self.leaderboard_rows,
+            self.overlay_font_family,
+            self.overlay_fonts_dir,
+            self.font_dir_btn,
+            self.overlay_time_offset,
+            self.overlay_width,
+            self.overlay_height,
+            self.overlay_fps,
+            *self.filter_checkboxes.values(),
+        ]
+        for spinbox in (
+            self.pre,
+            self.post,
+            self.camera_index,
+            self.race_start_camera_index,
+            self.intro_seconds,
+            self.broll_camera_group,
+            self.broll_camera_index,
+            self.broll_start_frame,
+            self.broll_seconds,
+            self.broll_time_offset,
+            self.leaderboard_rows,
+            self.overlay_time_offset,
+            self.overlay_width,
+            self.overlay_height,
+            self.overlay_fps,
+        ):
+            spinbox.valueChanged.connect(self._queue_save_settings)
+        for line_edit in (
+            self.output,
+            self.video_dir,
+            self.event_name,
+            self.overlay_font_family,
+            self.overlay_fonts_dir,
+        ):
+            line_edit.textChanged.connect(self._queue_save_settings)
+        for checkbox in (
+            self.auto_camera,
+            self.race_start_enabled,
+            self.race_start_auto_detect,
+            self.overlay_enabled,
+            self.broll_enabled,
+            self.leaderboard_enabled,
+            *self.filter_checkboxes.values(),
+        ):
+            checkbox.toggled.connect(self._queue_save_settings)
+        for combo in (self.camera_group_combo, self.race_start_camera_combo):
+            combo.currentIndexChanged.connect(self._queue_save_settings)
+            combo.activated.connect(self._queue_save_settings)
+            combo.editTextChanged.connect(self._queue_save_settings)
+
+    def _apply_settings(self, settings: AppSettings) -> None:
+        self._loading_settings = True
+        try:
+            self._current_settings = settings
+            self.pre.setValue(settings.pre_roll)
+            self.post.setValue(settings.post_roll)
+            self.output.setText(settings.output_dir)
+            self.video_dir.setText(settings.video_dir)
+            self.auto_camera.setChecked(settings.auto_camera)
+            self._camera_group_name = settings.camera_group_name
+            self._set_camera_group_options(
+                self.camera_group_combo,
+                resolve_camera_group_number(
+                    self._camera_groups, self._camera_group_name, settings.camera_group
+                ),
+            )
+            self.camera_index.setValue(settings.camera_index)
+            self.race_start_enabled.setChecked(settings.race_start_enabled)
+            self.race_start_auto_detect.setChecked(settings.race_start_auto_detect)
+            self._set_camera_group_options(
+                self.race_start_camera_combo, settings.race_start_camera_group
+            )
+            self.race_start_camera_index.setValue(settings.race_start_camera_index)
+            self.overlay_enabled.setChecked(settings.overlay_enabled)
+            self.event_name.setText(settings.event_name)
+            self.intro_seconds.setValue(settings.intro_seconds)
+            self.broll_enabled.setChecked(settings.broll_enabled)
+            self.broll_camera_group.setValue(settings.broll_camera_group)
+            self.broll_camera_index.setValue(settings.broll_camera_index)
+            self.broll_start_frame.setValue(settings.broll_start_frame)
+            self.broll_seconds.setValue(settings.broll_seconds)
+            self.broll_time_offset.setValue(settings.broll_time_offset)
+            self.leaderboard_enabled.setChecked(settings.leaderboard_enabled)
+            self.leaderboard_rows.setValue(settings.leaderboard_rows)
+            self.overlay_font_family.setText(settings.overlay_font_family)
+            self.overlay_fonts_dir.setText(settings.overlay_fonts_dir)
+            self.overlay_time_offset.setValue(settings.overlay_time_offset)
+            self.overlay_width.setValue(settings.overlay_width)
+            self.overlay_height.setValue(settings.overlay_height)
+            self.overlay_fps.setValue(settings.overlay_fps)
+            filters = settings.filters
+            self.chk_race_start.setChecked(filters.get("race_start", True))
+            self.chk_marker.setChecked(filters.get("replay_marker", True))
+            self.chk_player_incident.setChecked(filters.get("player_incident", True))
+            self.chk_spin.setChecked(filters.get("spin", True))
+            self.chk_crash.setChecked(filters.get("crash", True))
+            self.chk_offtrack.setChecked(filters.get("offtrack", True))
+            self.chk_nearmiss.setChecked(filters.get("near_miss", False))
+            self._scan_sessions_mode = settings.scan_sessions_mode
+            self._scan_session_nums = list(settings.scan_session_nums)
+            self._rebuild_session_checkboxes()
+        finally:
+            self._loading_settings = False
 
     def _settings_from_ui(self) -> AppSettings:
-        return AppSettings(
+        # Build on the loaded snapshot so fields with no UI control survive a
+        # save (Camera plan details, for example).
+        return replace(self._current_settings,
             pre_roll=self.pre.value(),
             post_roll=self.post.value(),
             output_dir=self.output.text().strip() or str(default_output_dir()),
@@ -607,11 +697,28 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self, announce: bool = True) -> None:
         try:
-            self.settings_store.save(self._settings_from_ui())
+            settings = self._settings_from_ui()
+            self.settings_store.save(settings)
+            self._current_settings = settings
+            self._save_error_reported = False
             if announce:
                 self._log(f"Settings saved to {self.settings_store.path}")
         except OSError as exc:
-            self._show_error(f"Could not save settings: {exc}")
+            message = f"ERROR: Could not save settings: {exc}"
+            if self._save_error_reported:
+                # Autosave runs on every edit; keep later failures visible in
+                # the log without stacking blocking dialogs.
+                self._log(message)
+            else:
+                self._show_error(f"Could not save settings: {exc}")
+            self._save_error_reported = True
+
+    def _queue_save_settings(self, *_args) -> None:
+        """Persist a user edit immediately, unless settings are being loaded or a Recording run is active."""
+
+        if self._loading_settings or self._activity == "record":
+            return
+        self._save_settings(announce=False)
 
     def _log(self, message: str) -> None:
         self.log.append(message)
@@ -781,12 +888,17 @@ class MainWindow(QMainWindow):
         self._rebuild_session_checkboxes()
 
     def _rebuild_session_checkboxes(self) -> None:
+        # Old checkboxes must not stay in the settings-control list.
+        for checkbox in self._session_checkboxes.values():
+            if checkbox in self._settings_controls:
+                self._settings_controls.remove(checkbox)
         while self.sessions_row.count():
             item = self.sessions_row.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
 
+        recording = self._activity == "record"
         self._session_checkboxes = {}
         options = self._session_options
         if not options:
@@ -819,11 +931,14 @@ class MainWindow(QMainWindow):
             checkbox = QCheckBox(str(option.get("label") or f"S{num}"))
             checkbox.setChecked(num in selected)
             checkbox.toggled.connect(self._on_session_checkbox_toggled)
+            checkbox.toggled.connect(self._queue_save_settings)
+            checkbox.setEnabled(not recording)
             self.sessions_row.addWidget(checkbox)
             self._session_checkboxes[num] = checkbox
+            self._settings_controls.append(checkbox)
         self.sessions_row.addStretch()
-        self.sessions_all_race_btn.setEnabled(True)
-        self.sessions_all_btn.setEnabled(True)
+        self.sessions_all_race_btn.setEnabled(not recording)
+        self.sessions_all_btn.setEnabled(not recording)
 
     def _on_session_checkbox_toggled(self, _checked: bool) -> None:
         self._scan_sessions_mode = "custom"
@@ -841,6 +956,7 @@ class MainWindow(QMainWindow):
             checkbox.blockSignals(True)
             checkbox.setChecked(num in nums)
             checkbox.blockSignals(False)
+        self._queue_save_settings()
 
     def _select_all_race_sessions(self) -> None:
         self._set_session_selection(self._default_scan_sessions(self._session_options), "race_only")
@@ -1013,7 +1129,7 @@ class MainWindow(QMainWindow):
         self.connection_status.setText("Finding replay markers…")
         self.progress.setRange(0, 0)
         self._log(
-            "Finding official replay incident markers. iRacing must have this replay loaded and be out of the car."
+            "Scanning for replay markers. iRacing must have this replay loaded and be out of the car."
         )
         self.scanner = OfficialIncidentScanner(selected_session_nums=selected_sessions)
         self.scanner.status.connect(self._log)
@@ -1024,11 +1140,11 @@ class MainWindow(QMainWindow):
         self.scanner.start()
 
     def _official_progress(self, count: int, _limit: int) -> None:
-        self._log(f"Found {count} replay incident marker(s)…")
+        self._log(f"Found {count} replay marker(s)…")
 
     def _official_scan_error(self, message: str) -> None:
         self._official_scan_failed = True
-        self.connection_status.setText("Official scan failed")
+        self.connection_status.setText("Replay marker scan failed")
         self._show_error(message)
 
     def _official_scan_complete(self, result: object) -> None:
@@ -1047,12 +1163,12 @@ class MainWindow(QMainWindow):
         if cancelled and not failed:
             self.connection_status.setText("Scan cancelled")
             self._log(
-                f"Official scan cancelled. Kept {len(self.incidents)} event(s) found before stopping."
+                f"Replay marker scan cancelled. Kept {len(self.incidents)} event(s) found before stopping."
             )
         elif not failed:
             self.connection_status.setText("Replay markers ready")
             self._log(
-                f"Official scan complete. Found {len(self.incidents)} event(s); "
+                f"Replay marker scan complete. Found {len(self.incidents)} event(s); "
                 "review selections before recording."
             )
         self._finish_activity("official")
@@ -1069,9 +1185,9 @@ class MainWindow(QMainWindow):
         self._hint_scan_failed = False
         self._begin_activity("hints")
         self.progress.setRange(0, 0)
-        self.connection_status.setText("Scanning telemetry hints…")
+        self.connection_status.setText("Scanning for candidates…")
         self._log(
-            "Scanning the replay from the start for optional telemetry candidates. "
+            "Scanning the replay from the start for candidates. "
             "This can take approximately the replay duration."
         )
         self.hint_scanner = TelemetryHintScanner(
@@ -1099,7 +1215,7 @@ class MainWindow(QMainWindow):
 
     def _hint_scan_error(self, message: str) -> None:
         self._hint_scan_failed = True
-        self.connection_status.setText("Hint scan failed")
+        self.connection_status.setText("Candidate scan failed")
         self._show_error(message)
 
     def _hint_scan_finished(self) -> None:
@@ -1108,7 +1224,7 @@ class MainWindow(QMainWindow):
         if not self._hint_scan_failed:
             self.connection_status.setText("Event review ready")
             self._log(
-                "Telemetry hint scan complete. Candidates are not confirmed incidents; "
+                "Candidate scan complete. Candidates may be false positives; "
                 "review them before recording."
             )
         self._finish_activity("hints")
@@ -1447,7 +1563,7 @@ class MainWindow(QMainWindow):
         self._begin_activity("record")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.connection_status.setText("Recording native highlights…")
+        self.connection_status.setText("Recording native clips…")
         self._log(
             "Native recording started. Keep the simulator running, out of the car, and avoid changing replay controls."
         )
@@ -1528,7 +1644,7 @@ class MainWindow(QMainWindow):
         self._open_path(path)
         target = Path(path)
         if target.is_file():
-            message = f"Highlight video saved to:\n{path}"
+            message = f"Video saved to:\n{path}"
         else:
             message = f"Completed clips were preserved in:\n{path}"
         QMessageBox.information(self, "Recording cancelled", message)
@@ -1549,7 +1665,16 @@ class MainWindow(QMainWindow):
 
     def _update_controls(self) -> None:
         busy = self._activity is not None
+        recording = self._activity == "record"
         has_events = bool(self.incidents)
+        # A Recording run uses the settings captured at its start; edits during
+        # the run are locked out and restored when the run finishes.
+        for control in self._settings_controls:
+            control.setEnabled(not recording)
+        # Quick-select buttons only make sense when sessions are available.
+        has_sessions = bool(self._session_options)
+        self.sessions_all_race_btn.setEnabled(has_sessions and not recording)
+        self.sessions_all_btn.setEnabled(has_sessions and not recording)
         self.preflight_btn.setEnabled(not busy)
         self.scan_btn.setEnabled(not busy)
         self.hints_btn.setEnabled(not busy)
@@ -1561,7 +1686,6 @@ class MainWindow(QMainWindow):
         self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
         self.record_btn.setEnabled(not busy and has_events)
         self.stop_btn.setEnabled(busy)
-        self.save_btn.setEnabled(not busy)
 
     def _stop_all(self) -> None:
         if self.scanner and self.scanner.isRunning():

@@ -2,13 +2,14 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.core.models import Incident
 from app.core.settings import AppSettings
@@ -90,6 +91,21 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Pending", self.window.table.item(0, 8).text())
         self.assertEqual(event.event_id, self.window.table.item(0, 1).data(Qt.ItemDataRole.UserRole))
         self.assertEqual(9, self.window.table.columnCount())
+
+    def test_user_facing_labels_use_canonical_domain_language(self):
+        self.assertEqual("Find replay markers", self.window.scan_btn.text())
+        self.assertEqual("Find candidates", self.window.hints_btn.text())
+        self.assertEqual("Record selected native clips", self.window.record_btn.text())
+
+        label_texts = [label.text() for label in self.window.findChildren(QLabel)]
+        title_labels = [text for text in label_texts if "Video title" in text or "Event name" in text]
+        self.assertEqual(["Video title"], title_labels)
+
+        self.assertEqual("Spin", self.window.chk_spin.text())
+        self.assertEqual("Off-track", self.window.chk_offtrack.text())
+        self.assertEqual("Possible crash", self.window.chk_crash.text())
+        self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
+        self.assertEqual("Player incident count", self.window.chk_player_incident.text())
 
     def test_drivers_cell_seeds_names_and_is_the_only_editable_cell(self):
         event = self._marker(driver_names=["Alice", "Bob"], driver_name="Alice", car_idx_b=4)
@@ -585,6 +601,166 @@ class EventTableTests(unittest.TestCase):
             ["Off-track", "Off-track"],
             [self.window.table.item(row, 4).text() for row in range(2)],
         )
+
+    # Settings auto-persistence and Recording-run locking.
+
+    def test_setting_changes_persist_immediately_without_a_save_action(self):
+        output_dir = str(Path(self._tmp.name) / "highlights")
+
+        self.window.pre.setValue(7.5)
+        self.window.output.setText(output_dir)
+        self.window.chk_marker.setChecked(False)
+
+        loaded = self.window.settings_store.load()
+        self.assertEqual(7.5, loaded.pre_roll)
+        self.assertEqual(output_dir, loaded.output_dir)
+        self.assertFalse(loaded.filters["replay_marker"])
+        # An explicit save would announce itself in the log; autosave does not.
+        self.assertNotIn("Settings saved to", self.window.log.toPlainText())
+
+    def test_no_save_settings_control_is_present(self):
+        buttons = self.window.findChildren(QPushButton)
+        self.assertFalse(
+            any("save settings" in button.text().casefold() for button in buttons),
+            [button.text() for button in buttons],
+        )
+
+    def test_applying_saved_settings_does_not_rewrite_the_settings_file(self):
+        store = self.window.settings_store
+        store.save(AppSettings(event_name="Seeded", pre_roll=6.0))
+        before = store.path.read_text(encoding="utf-8")
+
+        self.window._apply_settings(AppSettings(event_name="In memory", pre_roll=1.0))
+
+        self.assertEqual(before, store.path.read_text(encoding="utf-8"))
+        self.assertEqual("Seeded", store.load().event_name)
+
+    def test_ui_edit_preserves_settings_with_no_ui_control(self):
+        self.window._apply_settings(AppSettings(
+            race_start_corner_mode="manual_frame",
+            race_start_handoff="none",
+            race_start_search_seconds=42.0,
+        ))
+
+        self.window.intro_seconds.setValue(9.5)
+
+        loaded = self.window.settings_store.load()
+        self.assertEqual(9.5, loaded.intro_seconds)
+        self.assertEqual("manual_frame", loaded.race_start_corner_mode)
+        self.assertEqual("none", loaded.race_start_handoff)
+        self.assertEqual(42.0, loaded.race_start_search_seconds)
+
+    def test_recording_run_locks_settings_and_restores_them(self):
+        controls = (
+            self.window.pre,
+            self.window.output,
+            self.window.camera_group_combo,
+            self.window.overlay_enabled,
+            self.window.chk_marker,
+        )
+        self.assertTrue(all(control.isEnabled() for control in controls))
+
+        self.window._begin_activity("record")
+        try:
+            self.assertFalse(any(control.isEnabled() for control in controls))
+        finally:
+            self.window._finish_activity("record")
+
+        self.assertTrue(all(control.isEnabled() for control in controls))
+
+    def test_non_record_activity_does_not_lock_settings(self):
+        controls = (
+            self.window.pre,
+            self.window.output,
+            self.window.camera_group_combo,
+            self.window.overlay_enabled,
+            self.window.chk_marker,
+        )
+
+        self.window._begin_activity("official")
+        try:
+            self.assertTrue(all(control.isEnabled() for control in controls))
+        finally:
+            self.window._finish_activity("official")
+
+    def test_changes_during_a_recording_run_are_not_persisted(self):
+        self.window._begin_activity("record")
+        try:
+            self.window.pre.setValue(11.0)
+            self.assertNotEqual(11.0, self.window.settings_store.load().pre_roll)
+        finally:
+            self.window._finish_activity("record")
+
+    def test_autosaved_settings_are_shown_when_reopened(self):
+        output_dir = str(Path(self._tmp.name) / "reopened")
+        self.window.pre.setValue(8.5)
+        self.window.output.setText(output_dir)
+        self.window.chk_marker.setChecked(False)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+
+        self.assertEqual(8.5, reopened.pre.value())
+        self.assertEqual(output_dir, reopened.output.text())
+        self.assertFalse(reopened.chk_marker.isChecked())
+
+    def test_session_checkbox_autosaves_and_locks_during_a_recording_run(self):
+        self.window._session_options = [{
+            "num": 3,
+            "session_type": "Race",
+            "session_name": "Race 1",
+            "label": "Race",
+        }]
+        self.window._rebuild_session_checkboxes()
+        checkbox = self.window._session_checkboxes[3]
+        self.assertTrue(checkbox.isEnabled())
+
+        checkbox.setChecked(False)
+        loaded = self.window.settings_store.load()
+        self.assertEqual("custom", loaded.scan_sessions_mode)
+        self.assertEqual([], loaded.scan_session_nums)
+
+        self.window._begin_activity("record")
+        try:
+            self.assertFalse(checkbox.isEnabled())
+        finally:
+            self.window._finish_activity("record")
+        self.assertTrue(checkbox.isEnabled())
+
+    def test_repeated_save_failures_show_one_warning(self):
+        with patch.object(self.window.settings_store, "save", side_effect=OSError("disk full")), \
+                patch.object(main_window_module.QMessageBox, "warning") as warning:
+            self.window.pre.setValue(5.0)
+            self.window.output.setText("C:/unsaved")
+
+        self.assertEqual(1, warning.call_count)
+        self.assertEqual(
+            2, self.window.log.toPlainText().count("ERROR: Could not save settings")
+        )
+
+        # A success clears the latch, so a later failure warns again.
+        with patch.object(self.window.settings_store, "save"), \
+                patch.object(main_window_module.QMessageBox, "warning") as no_warning:
+            self.window.pre.setValue(6.0)
+        self.assertEqual(0, no_warning.call_count)
+
+        with patch.object(self.window.settings_store, "save", side_effect=OSError("again")), \
+                patch.object(main_window_module.QMessageBox, "warning") as warning_again:
+            self.window.output.setText("C:/still-unsaved")
+        self.assertEqual(1, warning_again.call_count)
+
+    def test_session_quick_buttons_stay_disabled_without_sessions(self):
+        self.assertFalse(self.window.sessions_all_race_btn.isEnabled())
+        self.assertFalse(self.window.sessions_all_btn.isEnabled())
+
+        self.window._begin_activity("official")
+        try:
+            self.assertFalse(self.window.sessions_all_race_btn.isEnabled())
+            self.assertFalse(self.window.sessions_all_btn.isEnabled())
+        finally:
+            self.window._finish_activity("official")
 
 
 if __name__ == "__main__":

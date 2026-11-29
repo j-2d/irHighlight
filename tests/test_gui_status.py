@@ -282,9 +282,9 @@ class ScanStatusTests(unittest.TestCase):
         window._official_scan_error("SDK unavailable")
         window._official_scan_complete([self._event()])
 
-        self.assertEqual("Official scan failed", window.connection_status.text)
+        self.assertEqual("Replay marker scan failed", window.connection_status.text)
         self.assertEqual([], window.incidents)
-        self.assertFalse(any("Official scan complete" in line for line in window.logs))
+        self.assertFalse(any("Replay marker scan complete" in line for line in window.logs))
         self.assertFalse(any("Found 0 event" in line for line in window.logs))
         self.assertEqual(["official"], window.finished)
 
@@ -310,6 +310,7 @@ class ScanStatusTests(unittest.TestCase):
             window._start_official_scan()
 
         self.assertFalse(window._official_scan_failed)
+        self.assertEqual("Finding replay markers…", window.connection_status.text)
         self.assertEqual(["official"], window.activities)
         self.assertEqual(1, len(scanners))
         self.assertTrue(scanners[0].started)
@@ -320,15 +321,15 @@ class ScanStatusTests(unittest.TestCase):
         window._hint_scan_error("SDK unavailable")
         window._hint_scan_finished()
 
-        self.assertEqual("Hint scan failed", window.connection_status.text)
-        self.assertFalse(any("Telemetry hint scan complete" in line for line in window.logs))
+        self.assertEqual("Candidate scan failed", window.connection_status.text)
+        self.assertFalse(any("Candidate scan complete" in line for line in window.logs))
 
     def test_successful_hint_scan_still_reports_completion(self):
         window = StubWindow()
         window._hint_scan_finished()
 
         self.assertEqual("Event review ready", window.connection_status.text)
-        self.assertTrue(any("Telemetry hint scan complete" in line for line in window.logs))
+        self.assertTrue(any("Candidate scan complete" in line for line in window.logs))
 
     def test_hint_scan_start_clears_previous_failure(self):
         window = StubWindow()
@@ -346,6 +347,7 @@ class ScanStatusTests(unittest.TestCase):
             window._start_hint_scan()
 
         self.assertFalse(window._hint_scan_failed)
+        self.assertEqual("Scanning for candidates…", window.connection_status.text)
         self.assertEqual(16, captured["playback_speed"])
         self.assertIsNone(captured.get("selected_session_nums"))
         self.assertEqual(1, len(scanners))
