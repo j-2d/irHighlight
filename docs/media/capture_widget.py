@@ -8,14 +8,13 @@ settled.
 
 Examples:
 
-    python docs/media/capture_widget.py --out demo.png
     python docs/media/capture_widget.py --out demo.png --title "Candidate thresholds"
     python docs/media/capture_widget.py --out demo.png --object-name table
+    python docs/media/capture_widget.py --out demo.png  # whole window
 
 Verify the result before attaching it to a PR:
 
-    powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 \
-        -Path demo.png -Expected "irHighlights"
+    powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 -Path demo.png -Expected "irHighlights"
 """
 
 from __future__ import annotations
@@ -74,8 +73,8 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
-    app = QApplication.instance() or QApplication([])
     if args.print_platform:
+        app = QApplication.instance() or QApplication([])
         print(QGuiApplication.platformName())
         return
     if args.out is None:
@@ -83,6 +82,7 @@ def main() -> None:
     if args.title and args.object_name:
         parser.error("use --title or --object-name, not both")
 
+    app = QApplication.instance() or QApplication([])
     # No live iRacing session is needed; skip preflight so it cannot open a
     # modal error box or change the captured state.
     MainWindow._start_preflight = lambda self: None  # noqa: SLF001

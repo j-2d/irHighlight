@@ -37,7 +37,10 @@ $decoder = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stre
 $bitmap = Await-Op ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new("en-US"))
 if ($null -eq $engine) {
-  Write-Error "No English OCR engine is installed; cannot verify screenshot text."
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if ($null -eq $engine) {
+  Write-Error "No OCR language pack is available; cannot verify screenshot text."
   exit 1
 }
 $result = Await-Op ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])

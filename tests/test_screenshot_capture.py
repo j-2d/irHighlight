@@ -33,8 +33,25 @@ class ScreenshotCaptureTests(unittest.TestCase):
             "PR screenshots must use the native platform so text renders",
         )
 
-    def test_verification_helper_is_available(self):
-        self.assertTrue((ROOT / "docs" / "media" / "verify_screenshot_text.ps1").is_file())
+    def test_verification_helper_is_available_and_parses(self):
+        script = ROOT / "docs" / "media" / "verify_screenshot_text.ps1"
+        self.assertTrue(script.is_file())
+        if sys.platform != "win32":
+            self.skipTest("PowerShell parser check is Windows-only")
+        command = (
+            "$tokens = $null; $errors = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile('{script}', "
+            "[ref]$tokens, [ref]$errors) | Out-Null; "
+            "if ($errors.Count) { $errors | ForEach-Object { Write-Output $_.Message }; exit 1 }"
+        )
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
     def test_pr_docs_warn_about_offscreen_captures(self):
         for relative_path in (
