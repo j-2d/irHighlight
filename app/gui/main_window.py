@@ -1809,7 +1809,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Recording finished", message)
 
     def _record_cancelled(self, path: str) -> None:
-        if getattr(self, "_record_failed", False):
+        failed_stage = getattr(self, "_record_failed", False)
+        if failed_stage:
             self.connection_status.setText("Recording failed • no Final video")
             self._log("Recording stopped with a failed stage. Preserved output: " + path)
         else:
@@ -1818,11 +1819,16 @@ class MainWindow(QMainWindow):
         self._finish_activity("record")
         self._open_path(path)
         target = Path(path)
-        if target.is_file():
+        if failed_stage:
+            title = "Recording failed"
+            message = f"A promised output stage failed. Preserved output:\n{path}"
+        elif target.is_file():
+            title = "Recording cancelled"
             message = f"Video saved to:\n{path}"
         else:
+            title = "Recording cancelled"
             message = f"Completed clips were preserved in:\n{path}"
-        QMessageBox.information(self, "Recording cancelled", message)
+        QMessageBox.information(self, title, message)
 
     def _record_thread_finished(self) -> None:
         if self._activity == "record":

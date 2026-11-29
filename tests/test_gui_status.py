@@ -511,11 +511,13 @@ class ScanStatusTests(unittest.TestCase):
         window = StubWindow()
         window._record_failed = True
         window._open_path = lambda path: None
-        with patch.object(main_window_module.QMessageBox, "information"):
+        with patch.object(main_window_module.QMessageBox, "information") as information:
             window._record_cancelled("C:/run/highlights_20261127.mp4")
 
         self.assertEqual("Recording failed • no Final video", window.connection_status.text)
         self.assertTrue(any("failed stage" in line for line in window.logs))
+        self.assertEqual("Recording failed", information.call_args.args[1])
+        self.assertIn("promised output stage failed", information.call_args.args[2])
 
     def test_done_status_reports_native_only_diagnostic_combined_video(self):
         window = StubWindow()
