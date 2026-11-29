@@ -141,7 +141,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(0, loaded.overlay_width)
         self.assertEqual(0, loaded.overlay_height)
         self.assertEqual(0, loaded.overlay_fps)
-        self.assertEqual("race_only", loaded.scan_sessions_mode)
+        self.assertEqual("current", loaded.scan_sessions_mode)
         self.assertEqual([], loaded.scan_session_nums)
         # Missing non-overlay fields take their defaults too, and the saved
         # output folder default stays a normal setting (not a per-run prompt).

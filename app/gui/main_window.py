@@ -178,7 +178,7 @@ class MainWindow(QMainWindow):
         replay_grid.addWidget(replay_note, 0, 0, 1, 4)
         replay_grid.addWidget(self.preflight_btn, 1, 0)
         replay_grid.addWidget(self.scan_btn, 1, 1)
-        self.connection_status = QLabel("Not checked")
+        self.connection_status = QLabel("Check iRacing before discovery or recording.")
         self.connection_status.setObjectName("connectionStatus")
         replay_grid.addWidget(self.connection_status, 1, 2, 1, 2)
         layout.addWidget(replay_box)
@@ -216,8 +216,10 @@ class MainWindow(QMainWindow):
         self._camera_group_name = ""
         self._session_options: list[dict[str, object]] = []
         self._session_checkboxes: dict[int, QCheckBox] = {}
-        self._scan_sessions_mode = "race_only"
+        self._scan_sessions_mode = "current"
         self._scan_session_nums: list[int] = []
+        self._current_replay_session_num: int | None = None
+        self._iracing_ready = False
         self._set_camera_group_options(self.camera_group_combo, 1)
 
         settings_grid.addWidget(QLabel("Clip timing:"), 0, 0)
@@ -380,20 +382,20 @@ class MainWindow(QMainWindow):
         sessions_box = QGroupBox("Sessions to scan")
         sessions_layout = QVBoxLayout(sessions_box)
         sessions_top = QHBoxLayout()
-        self.sessions_all_race_btn = QPushButton("All race sessions")
-        self.sessions_all_race_btn.clicked.connect(self._select_all_race_sessions)
+        self.sessions_current_btn = QPushButton("Current session")
+        self.sessions_current_btn.clicked.connect(self._select_current_session)
         self.sessions_all_btn = QPushButton("All")
         self.sessions_all_btn.clicked.connect(self._select_all_sessions)
         quick_btn_width = max(
-            self.sessions_all_race_btn.sizeHint().width(),
+            self.sessions_current_btn.sizeHint().width(),
             self.sessions_all_btn.sizeHint().width(),
         )
-        self.sessions_all_race_btn.setFixedWidth(quick_btn_width)
+        self.sessions_current_btn.setFixedWidth(quick_btn_width)
         self.sessions_all_btn.setFixedWidth(quick_btn_width)
-        sessions_top.addWidget(self.sessions_all_race_btn)
+        sessions_top.addWidget(self.sessions_current_btn)
         sessions_top.addWidget(self.sessions_all_btn)
         sessions_top.addStretch()
-        self.sessions_hint = QLabel("From loaded replay SessionInfo")
+        self.sessions_hint = QLabel("Defaults to the current Replay Session")
         self.sessions_hint.setObjectName("detectedTrack")
         sessions_top.addWidget(self.sessions_hint)
         sessions_layout.addLayout(sessions_top)
@@ -750,7 +752,9 @@ class MainWindow(QMainWindow):
         if self._activity:
             return
         self._begin_activity("preflight")
+        self._iracing_ready = False
         self.connection_status.setText("Checking iRacing…")
+        self._update_controls()
         self.preflight_worker = PreflightWorker(self.video_dir.text().strip())
         self.preflight_worker.status.connect(self._log)
         self.preflight_worker.checked.connect(self._preflight_checked)
@@ -856,15 +860,17 @@ class MainWindow(QMainWindow):
         combined = f"{session_type} {session_name}"
         return "race" in combined or "heat" in combined or "feature" in combined
 
+    def _current_scan_session_default(self, options: list[dict[str, object]]) -> set[int]:
+        available = {int(opt["num"]) for opt in options if isinstance(opt.get("num"), int)}
+        current = self._current_replay_session_num
+        if current is not None and current in available:
+            return {current}
+        if len(available) == 1:
+            return set(available)
+        return set()
+
     def _default_scan_sessions(self, options: list[dict[str, object]]) -> set[int]:
-        race_nums = {
-            int(opt["num"])
-            for opt in options
-            if isinstance(opt.get("num"), int) and self._is_race_session_option(opt)
-        }
-        if race_nums:
-            return race_nums
-        return {int(opt["num"]) for opt in options if isinstance(opt.get("num"), int)}
+        return self._current_scan_session_default(options)
 
     def _apply_session_options(self, options: list[dict[str, object]]) -> None:
         normalized: list[dict[str, object]] = []
@@ -908,7 +914,7 @@ class MainWindow(QMainWindow):
             self.sessions_placeholder.setWordWrap(True)
             self.sessions_row.addWidget(self.sessions_placeholder)
             self.sessions_row.addStretch()
-            self.sessions_all_race_btn.setEnabled(False)
+            self.sessions_current_btn.setEnabled(False)
             self.sessions_all_btn.setEnabled(False)
             return
 
@@ -919,11 +925,11 @@ class MainWindow(QMainWindow):
         elif self._scan_sessions_mode == "custom":
             selected = {n for n in self._scan_session_nums if n in available_set}
             if not selected:
-                selected = self._default_scan_sessions(options)
-                self._scan_sessions_mode = "race_only"
+                selected = self._current_scan_session_default(options)
+                self._scan_sessions_mode = "current"
         else:
-            selected = self._default_scan_sessions(options)
-            self._scan_sessions_mode = "race_only"
+            selected = self._current_scan_session_default(options)
+            self._scan_sessions_mode = "current"
         self._scan_session_nums = sorted(selected)
 
         for option in options:
@@ -937,7 +943,7 @@ class MainWindow(QMainWindow):
             self._session_checkboxes[num] = checkbox
             self._settings_controls.append(checkbox)
         self.sessions_row.addStretch()
-        self.sessions_all_race_btn.setEnabled(not recording)
+        self.sessions_current_btn.setEnabled(not recording)
         self.sessions_all_btn.setEnabled(not recording)
 
     def _on_session_checkbox_toggled(self, _checked: bool) -> None:
@@ -958,8 +964,10 @@ class MainWindow(QMainWindow):
             checkbox.blockSignals(False)
         self._queue_save_settings()
 
-    def _select_all_race_sessions(self) -> None:
-        self._set_session_selection(self._default_scan_sessions(self._session_options), "race_only")
+    def _select_current_session(self) -> None:
+        current = self._current_replay_session_num
+        nums = {current} if current is not None else self._default_scan_sessions(self._session_options)
+        self._set_session_selection(nums, "current")
 
     def _select_all_sessions(self) -> None:
         nums = {int(opt["num"]) for opt in self._session_options if isinstance(opt.get("num"), int)}
@@ -1030,6 +1038,9 @@ class MainWindow(QMainWindow):
     def _start_race_start_scan(self) -> None:
         if self._activity:
             return
+        if not self._discovery_ready():
+            self._show_error(self._discovery_unavailable_reason())
+            return
         if not self.race_start_enabled.isChecked():
             self._show_error("Race start event is disabled in settings.")
             return
@@ -1071,6 +1082,12 @@ class MainWindow(QMainWindow):
 
     def _preflight_checked(self, report: object) -> None:
         details = report if isinstance(report, dict) else {}
+        self._iracing_ready = bool(details.get("connected"))
+        session_num = details.get("session_num")
+        try:
+            self._current_replay_session_num = int(session_num)
+        except (TypeError, ValueError):
+            self._current_replay_session_num = None
         if details.get("vidcap_enabled") is False:
             self.connection_status.setText("iRacing connected • native capture disabled")
         elif details.get("replay_loaded"):
@@ -1090,9 +1107,14 @@ class MainWindow(QMainWindow):
         sessions = details.get("sessions")
         if isinstance(sessions, list):
             self._apply_session_options(sessions)
+        self._rebuild_event_table()
+        self._update_controls()
 
     def _preflight_error(self, message: str) -> None:
-        self.connection_status.setText("iRacing unavailable")
+        self._iracing_ready = False
+        self._current_replay_session_num = None
+        self.connection_status.setText("iRacing unavailable — click Check iRacing before discovery or recording")
+        self._update_controls()
         self._show_error(message)
 
     def _clear_events(self) -> None:
@@ -1104,23 +1126,54 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
 
+    def _visible_events(self) -> list[Incident]:
+        current = self._current_replay_session_num
+        if current is None:
+            return list(self.incidents)
+        visible: list[Incident] = []
+        for event in self.incidents:
+            if event.session_num is None or int(event.session_num) == current:
+                visible.append(event)
+        return visible
+
+    def _rebuild_event_table(self) -> None:
+        self._updating_table = True
+        try:
+            self.table.setRowCount(0)
+            self._row_by_event_id.clear()
+            for event in self._visible_events():
+                self._insert_event_row(self.table.rowCount(), event)
+        finally:
+            self._updating_table = False
+        self._update_controls()
+
     def _selected_session_nums_for_scan(self) -> set[int] | None:
         if self._session_options:
             selected = self._selected_scan_session_nums()
             if not selected:
-                self._show_error("Select at least one session to scan.")
-                return None
+                current = self._current_replay_session_num
+                available = {int(opt["num"]) for opt in self._session_options if isinstance(opt.get("num"), int)}
+                if current is not None and current in available:
+                    selected = {current}
+                    self._set_session_selection(selected, "current")
+                else:
+                    self._show_error("Select at least one session to scan.")
+                    return None
             return selected
+        if self._current_replay_session_num is not None:
+            return {self._current_replay_session_num}
         return None
 
     def _start_official_scan(self) -> None:
         if self._activity:
             return
+        if not self._discovery_ready():
+            self._show_error(self._discovery_unavailable_reason())
+            return
         selected_sessions = self._selected_session_nums_for_scan()
-        if self._session_options and selected_sessions is None:
+        if selected_sessions is None and self._session_options:
             return
         self._save_settings(announce=False)
-        self._clear_events()
         self._official_scan_failed = False
         # Marker metadata names only the camera car; the map lets a near-miss's
         # second car be seeded into the editable Drivers cell.
@@ -1176,8 +1229,11 @@ class MainWindow(QMainWindow):
     def _start_hint_scan(self) -> None:
         if self._activity:
             return
+        if not self._discovery_ready():
+            self._show_error(self._discovery_unavailable_reason())
+            return
         selected_sessions = self._selected_session_nums_for_scan()
-        if self._session_options and selected_sessions is None:
+        if selected_sessions is None and self._session_options:
             return
         self._save_settings(announce=False)
         self._driver_names = _fetch_driver_names(self._log)
@@ -1396,17 +1452,23 @@ class MainWindow(QMainWindow):
         keys = [self._event_order_key(existing) for existing in self.incidents]
         # bisect_right keeps events with the same replay position in the order
         # they were discovered, so equal keys never reorder earlier rows.
-        row = bisect_right(keys, self._event_order_key(event))
-        self.incidents.insert(row, event)
+        insert_at = bisect_right(keys, self._event_order_key(event))
+        self.incidents.insert(insert_at, event)
         self._events_by_id[event.event_id] = event
-        self.table.insertRow(row)
-        # Inserting a row shifts every later row down by one; rebuilding from
-        # the (now ordered) incident list keeps the lookup in sync with the UI.
-        self._row_by_event_id = {
-            incident.event_id: index
-            for index, incident in enumerate(self.incidents)
-        }
 
+        visible = self._visible_events()
+        if event in visible:
+            row = visible.index(event)
+            self.table.insertRow(row)
+            self._insert_event_row(row, event)
+            self._row_by_event_id = {
+                incident.event_id: index
+                for index, incident in enumerate(visible)
+                if self.table.item(index, 1) is not None
+            }
+        self._update_controls()
+
+    def _insert_event_row(self, row: int, event: Incident) -> None:
         checkbox = QCheckBox()
         checkbox.setChecked(event.include)
         checkbox.stateChanged.connect(
@@ -1458,7 +1520,7 @@ class MainWindow(QMainWindow):
                 cell.setFlags(flags)
         finally:
             self._updating_table = False
-        self._update_controls()
+        self._row_by_event_id[event.event_id] = row
 
     @staticmethod
     def _severity_color(severity: str) -> QColor | None:
@@ -1550,6 +1612,9 @@ class MainWindow(QMainWindow):
 
     def _start_recording(self) -> None:
         if self._activity:
+            return
+        if not self._discovery_ready():
+            self._show_error(self._discovery_unavailable_reason())
             return
         selected = [event for event in self.incidents if event.include]
         if not selected:
@@ -1663,28 +1728,35 @@ class MainWindow(QMainWindow):
         self._activity = None
         self._update_controls()
 
+    def _discovery_ready(self) -> bool:
+        return bool(self._iracing_ready)
+
+    def _discovery_unavailable_reason(self) -> str:
+        return "Check iRacing before discovery or recording."
+
     def _update_controls(self) -> None:
         busy = self._activity is not None
         recording = self._activity == "record"
         has_events = bool(self.incidents)
+        ready = self._discovery_ready()
         # A Recording run uses the settings captured at its start; edits during
         # the run are locked out and restored when the run finishes.
         for control in self._settings_controls:
             control.setEnabled(not recording)
         # Quick-select buttons only make sense when sessions are available.
         has_sessions = bool(self._session_options)
-        self.sessions_all_race_btn.setEnabled(has_sessions and not recording)
+        self.sessions_current_btn.setEnabled(has_sessions and not recording)
         self.sessions_all_btn.setEnabled(has_sessions and not recording)
         self.preflight_btn.setEnabled(not busy)
-        self.scan_btn.setEnabled(not busy)
-        self.hints_btn.setEnabled(not busy)
-        self.race_start_scan_btn.setEnabled(not busy)
-        self.mark_race_start_btn.setEnabled(not busy)
-        self.mark_race_corner_btn.setEnabled(not busy)
-        self.clear_race_marks_btn.setEnabled(not busy)
-        self.refresh_cameras_btn.setEnabled(not busy)
+        self.scan_btn.setEnabled(not busy and ready)
+        self.hints_btn.setEnabled(not busy and ready)
+        self.race_start_scan_btn.setEnabled(not busy and ready)
+        self.mark_race_start_btn.setEnabled(not busy and ready)
+        self.mark_race_corner_btn.setEnabled(not busy and ready)
+        self.clear_race_marks_btn.setEnabled(not busy and ready)
+        self.refresh_cameras_btn.setEnabled(not busy and ready)
         self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
-        self.record_btn.setEnabled(not busy and has_events)
+        self.record_btn.setEnabled(not busy and ready and has_events)
         self.stop_btn.setEnabled(busy)
 
     def _stop_all(self) -> None:
