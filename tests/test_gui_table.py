@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -207,6 +208,238 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Possible crash", self.window.chk_crash.text())
         self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
         self.assertEqual("Player incident count", self.window.chk_player_incident.text())
+
+    def test_review_filters_group_is_docked_above_table_with_live_count(self):
+        window = self.window
+        filters = window.findChild(QGroupBox, "reviewFilters")
+        self.assertIsNotNone(filters)
+        self.assertEqual("Review filters — included Event types", filters.title())
+
+        root_layout = window.centralWidget().layout()
+        root_widgets = [
+            root_layout.itemAt(index).widget()
+            for index in range(root_layout.count())
+        ]
+        # Docked directly above the review table, not inside the settings grid.
+        self.assertEqual(root_widgets.index(filters) + 1, root_widgets.index(window.table))
+        grid_host = window.findChild(QWidget, "settingsGrid")
+        self.assertNotIn(filters, grid_host.findChildren(QWidget))
+
+        count = window.findChild(QLabel, "filterCount")
+        self.assertIsNotNone(count)
+        self.assertIs(count.parent(), filters)
+        self.assertEqual("0 of 0 Events included", count.text())
+
+        note_text = (
+            "Applies to Events already in the review table · changes Include, "
+            "not candidate discovery."
+        )
+        notes = [label for label in window.findChildren(QLabel) if label.text() == note_text]
+        self.assertEqual(1, len(notes))
+        self.assertIs(notes[0].parent(), filters)
+        self.assertFalse(notes[0].isHidden())
+
+        labels = [checkbox.text() for checkbox in filters.findChildren(QCheckBox)]
+        for expected in (
+            "Race start", "Replay markers", "Player incident count", "Spin",
+            "Possible crash", "Off-track", "Near-miss candidate",
+        ):
+            with self.subTest(label=expected):
+                self.assertIn(expected, labels)
+
+        # No legacy Event sources wording remains anywhere visible.
+        self.assertFalse(
+            any("Event sources" in box.title() for box in window.findChildren(QGroupBox))
+        )
+        self.assertFalse(
+            any("Event sources" in label.text() for label in window.findChildren(QLabel))
+        )
+
+    def test_excluded_rows_are_dimmed_but_still_visible(self):
+        window = self.window
+        included = self._marker(frame=600, time=10.0)
+        excluded = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        excluded.include = False
+        window._add_event(included)
+        window._add_event(excluded)
+
+        included_row = window._row_by_event_id[included.event_id]
+        excluded_row = window._row_by_event_id[excluded.event_id]
+        self.assertEqual(2, window.table.rowCount())
+        self.assertFalse(window.table.isRowHidden(excluded_row))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+
+        included_checkbox = window.table.cellWidget(included_row, 0)
+        excluded_checkbox = window.table.cellWidget(excluded_row, 0)
+        self.assertFalse(bool(included_checkbox.property("excluded")))
+        self.assertEqual("", included_checkbox.styleSheet())
+        self.assertTrue(excluded_checkbox.property("excluded"))
+        self.assertTrue(excluded_checkbox.styleSheet().strip())
+
+        # Every cell is dimmed, not just the Include cell.
+        dim_color = window.table.item(excluded_row, 3).foreground().color()
+        self.assertNotEqual(
+            window.table.item(included_row, 3).foreground().color(), dim_color
+        )
+        for column in range(1, window.table.columnCount()):
+            cell = window.table.item(excluded_row, column)
+            self.assertIsNotNone(cell)
+            self.assertEqual(dim_color, cell.foreground().color())
+
+        excluded_checkbox.setChecked(True)
+        self.assertTrue(excluded.include)
+        self.assertFalse(bool(excluded_checkbox.property("excluded")))
+        self.assertEqual("", excluded_checkbox.styleSheet())
+        self.assertNotEqual(
+            dim_color, window.table.item(excluded_row, 3).foreground().color()
+        )
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+
+        window.chk_spin.setChecked(False)
+        self.assertTrue(excluded_checkbox.property("excluded"))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertEqual(2, window.table.rowCount())
+
+        # A table rebuild keeps the dim state without dropping the row.
+        window._rebuild_event_table()
+        rebuilt_row = window._row_by_event_id[excluded.event_id]
+        self.assertFalse(window.table.isRowHidden(rebuilt_row))
+        self.assertTrue(window.table.cellWidget(rebuilt_row, 0).property("excluded"))
+        self.assertEqual(2, window.table.rowCount())
+
+        window.chk_spin.setChecked(True)
+        self.assertFalse(
+            bool(window.table.cellWidget(rebuilt_row, 0).property("excluded"))
+        )
+
+    def test_filter_count_tracks_row_edits_and_disables_record_at_zero(self):
+        window = self.window
+        window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}
+            ],
+        })
+        marker = self._marker(session_num=2)
+        spin = self._hint(
+            kind="Spin", frame=660, time=11.0, session_num=2,
+            car_idx=4, driver_name="Bob",
+        )
+        window._add_event(marker)
+        window._add_event(spin)
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+
+        marker_checkbox = window.table.cellWidget(
+            window._row_by_event_id[marker.event_id], 0
+        )
+        marker_checkbox.setChecked(False)
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+
+        spin_checkbox = window.table.cellWidget(
+            window._row_by_event_id[spin.event_id], 0
+        )
+        spin_checkbox.setChecked(False)
+        self.assertEqual("0 of 2 Events included", window.filter_count.text())
+        self.assertFalse(window.record_btn.isEnabled())
+
+        window.chk_spin.setChecked(False)
+        window.chk_spin.setChecked(True)  # a real toggle re-includes the Spin Event
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+
+        marker_checkbox.setChecked(True)
+        window.chk_marker.setChecked(False)
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        window.chk_spin.setChecked(False)
+        self.assertEqual("0 of 2 Events included", window.filter_count.text())
+        self.assertFalse(window.record_btn.isEnabled())
+
+    def test_filter_toggle_retroactively_sets_include_on_existing_events(self):
+        window = self.window
+        marker = self._marker()
+        spin = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        window._add_event(marker)
+        window._add_event(spin)
+        marker_row = window._row_by_event_id[marker.event_id]
+        spin_row = window._row_by_event_id[spin.event_id]
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+
+        window.chk_spin.setChecked(False)
+        self.assertFalse(spin.include)
+        self.assertFalse(window.table.cellWidget(spin_row, 0).isChecked())
+        self.assertTrue(marker.include)  # a different filter is untouched
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertEqual(2, window.table.rowCount())  # no row is hidden
+
+        window.chk_spin.setChecked(True)
+        self.assertTrue(spin.include)
+        self.assertTrue(window.table.cellWidget(spin_row, 0).isChecked())
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+
+        window.chk_marker.setChecked(False)
+        self.assertFalse(marker.include)
+        self.assertFalse(window.table.cellWidget(marker_row, 0).isChecked())
+        self.assertTrue(spin.include)
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertEqual(2, window.table.rowCount())
+        self.assertFalse(window.settings_store.load().filters["replay_marker"])
+
+    def test_filter_toggle_sets_default_for_later_matching_events(self):
+        window = self.window
+        window.chk_spin.setChecked(False)
+        earlier = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        window._add_event(earlier)
+        self.assertFalse(earlier.include)
+        self.assertFalse(window.table.cellWidget(0, 0).isChecked())
+        self.assertEqual("0 of 1 Events included", window.filter_count.text())
+
+        window.chk_spin.setChecked(True)
+        self.assertTrue(earlier.include)  # the existing Event follows the toggle
+        later = self._hint(
+            kind="Spin", frame=720, time=12.0, car_idx=5, driver_name="Dana"
+        )
+        window._add_event(later)
+        self.assertTrue(later.include)  # later matching Events inherit the default
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+
+    def test_review_filters_do_not_change_candidate_discovery(self):
+        window = self.window
+        window.detector.feed(self._telemetry())
+        window.detector.feed(self._candidate_sample())
+        first_kinds = sorted(event.kind for event in window.detector.events)
+        first_count = len(first_kinds)
+        self.assertGreater(first_count, 0)
+
+        for checkbox in window.filter_checkboxes.values():
+            checkbox.setChecked(not checkbox.isChecked())
+            checkbox.setChecked(not checkbox.isChecked())
+
+        later_sample = self._telemetry(
+            replay_time=200.0,
+            frame=8000,
+            frame_end=8000,
+            yaw_rate=1.4,
+            car_track_surfaces=[
+                SURFACE_ON_TRACK, SURFACE_ON_TRACK,
+                SURFACE_OFF_TRACK, SURFACE_ON_TRACK,
+            ],
+            car_lap_dist_pct=[0.5, 0.5001, 0.6, 0.7],
+        )
+        window.detector.feed(self._telemetry(replay_time=199.0, frame=7900, frame_end=7900))
+        window.detector.feed(later_sample)
+        new_events = window.detector.events[first_count:]
+        self.assertEqual(first_kinds, sorted(event.kind for event in new_events))
 
     def test_overlay_checkbox_and_native_only_diagnostic_label_are_clear(self):
         checkbox = self.window.overlay_enabled
@@ -498,7 +731,7 @@ class EventTableTests(unittest.TestCase):
                 else:
                     self.assertEqual(QColor(expected), color)
 
-    def test_source_toggle_leaves_existing_event_includes_alone(self):
+    def test_review_filter_toggle_retroactively_sets_existing_event_includes(self):
         event = self._marker()
         self.window._add_event(event)
         checkbox = self.window.table.cellWidget(0, 0)
@@ -506,21 +739,25 @@ class EventTableTests(unittest.TestCase):
         self.assertTrue(checkbox.isChecked())
 
         for checked in (False, True):
-            with self.subTest(source_filter_checked=checked):
+            with self.subTest(review_filter_checked=checked):
                 self.window.chk_marker.setChecked(checked)
-                # A toggle only sets the default for Events discovered later.
-                self.assertTrue(event.include)
-                self.assertTrue(checkbox.isChecked())
+                # The existing Event follows the filter in both directions,
+                # while its row stays visible.
+                self.assertEqual(checked, event.include)
+                self.assertEqual(checked, checkbox.isChecked())
+                self.assertEqual(1, self.window.table.rowCount())
+                self.assertFalse(self.window.table.isRowHidden(0))
                 self.assertEqual(
                     checked, self.window.settings_store.load().filters["replay_marker"]
                 )
 
-        # A row checkbox is the only selection mechanism for an existing Event.
-        checkbox.setChecked(False)
-        self.assertFalse(event.include)
-        self.assertTrue(self.window.chk_marker.isChecked())
-        checkbox.setChecked(True)
-        self.assertTrue(event.include)
+        # The latest toggle also becomes the default for later matching Events.
+        self.window.chk_marker.setChecked(False)
+        later = self._marker(frame=700, time=12.0)
+        self.window._add_event(later)
+        self.assertFalse(later.include)
+        self.assertEqual(2, self.window.table.rowCount())
+        self.assertFalse(self.window.table.isRowHidden(1))
 
     def test_official_marker_and_nearby_hint_same_car_are_collapsed(self):
         marker = self._marker()
@@ -1206,12 +1443,15 @@ class EventTableTests(unittest.TestCase):
             other_row = row_for(other_id)
             self.assertIn("S1", self.window.table.item(other_row, 2).text())
 
-            # (b) Toggling the source after discovery leaves existing rows'
-            # inclusion and Drivers untouched, but changes the default for a
-            # newly discovered Event from that source.
+            # (b) Toggling a Review filter retroactively changes Include on
+            # matching Events already in the table, leaves Drivers untouched,
+            # and never hides a row. Later matching Events inherit the default.
             self.window.chk_spin.setChecked(True)
-            self.assertFalse(self.window.table.cellWidget(spin_row, 0).isChecked())
+            self.assertTrue(self.window.table.cellWidget(spin_row, 0).isChecked())
+            self.assertTrue(spin.include)
             self.assertEqual("Bob", self.window.table.item(spin_row, 3).text())
+            self.assertEqual(3, self.window.table.rowCount())
+            self.assertFalse(self.window.table.isRowHidden(spin_row))
             marker_row = row_for(marker_id)
             self.assertTrue(self.window.table.cellWidget(marker_row, 0).isChecked())
             self.assertEqual("Alice", self.window.table.item(marker_row, 3).text())
@@ -1260,7 +1500,24 @@ class EventTableTests(unittest.TestCase):
             self.assertEqual("Recorded", reviewed.recording_status)
             self.assertEqual("C:/clips/marker.mp4", reviewed.output_path)
 
-            # (d) A Recording run receives exactly the Events whose Include
+            # (d) A table rebuild keeps every row, the stable identity, the
+            # review edits and the dim state of the excluded Event.
+            self.window._rebuild_event_table()
+            self.assertEqual(4, self.window.table.rowCount())
+            marker_row = row_for(marker_id)
+            marker_checkbox = self.window.table.cellWidget(marker_row, 0)
+            self.assertFalse(marker_checkbox.isChecked())
+            self.assertTrue(marker_checkbox.property("excluded"))
+            self.assertFalse(self.window.table.isRowHidden(marker_row))
+            self.assertEqual("Alice, Carol", self.window.table.item(marker_row, 3).text())
+            self.assertIs(marker, next(
+                event for event in self.window.incidents if event.event_id == marker_id
+            ))
+            self.assertFalse(marker.include)
+            self.assertEqual("Recorded", marker.recording_status)
+            self.assertEqual("C:/clips/marker.mp4", marker.output_path)
+
+            # (e) A Recording run receives exactly the Events whose Include
             # checkbox is on in the table.
             recorder_calls = []
 
@@ -1287,7 +1544,7 @@ class EventTableTests(unittest.TestCase):
             with patch.object(main_window_module, "NativeRecorder", FakeRecorder):
                 self.window._start_recording()
             try:
-                self.assertEqual([other_session, later_spin], recorder_calls[0])
+                self.assertEqual([other_session, spin, later_spin], recorder_calls[0])
             finally:
                 self.window._finish_activity("record")
 
@@ -1775,19 +2032,19 @@ class EventTableTests(unittest.TestCase):
             note.text(),
         )
 
-        filters = [
-            box for box in window.findChildren(QGroupBox)
-            if box.title().startswith("Event sources")
-        ]
-        self.assertEqual(1, len(filters))
+        filters = window.findChild(QGroupBox, "reviewFilters")
+        self.assertIsNotNone(filters)
+        self.assertEqual("Review filters — included Event types", filters.title())
+        count = window.findChild(QLabel, "filterCount")
+        self.assertIsNotNone(count)
         root_layout = window.centralWidget().layout()
         root_widgets = [
             root_layout.itemAt(index).widget() for index in range(root_layout.count())
         ]
         for before, after in (
             (grid_host, note),
-            (note, filters[0]),
-            (filters[0], window.table),
+            (note, filters),
+            (filters, window.table),
             (window.table, window.progress),
             (window.progress, window.log),
         ):
