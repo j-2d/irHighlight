@@ -233,12 +233,12 @@ class UnpausableGateway(FakeGateway):
 
 
 class HoppingGateway(FakeGateway):
-    """next_session lands directly on the first selected Session."""
+    """next_session lands on the first selected Session, before every marker."""
 
     def __init__(self):
         super().__init__(
-            incident_frames=[600, 1200, 1800],
-            session_by_frame={0: 0, 600: 0, 1200: 1, 1800: 2},
+            incident_frames=[600, 900, 1200],
+            session_by_frame={0: 0, 300: 1, 600: 0, 900: 1, 1200: 2},
             session_types={0: "Practice", 1: "Race", 2: "Race"},
             session_options=[
                 {"num": 0, "session_type": "Practice", "label": "Practice (S0)"},
@@ -249,7 +249,7 @@ class HoppingGateway(FakeGateway):
 
     def next_session(self):
         self.hops += 1
-        self.frame = 1200
+        self.frame = 300
 
 
 class StoppingGateway(FakeGateway):
@@ -361,6 +361,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             scanner.run()
 
         self.assertEqual([11413], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_FALLBACK_STOP, signals.completed[0].stop_reason)
 
     def test_four_five_second_gaps_are_kept_when_a_later_marker_follows(self):
@@ -375,6 +376,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             [600, 900, 1200, 1500, 1800, 5000],
             [event.frame for event in signals.markers],
         )
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
 
     def test_nudge_recovery_stays_inside_the_implementation(self):
@@ -387,6 +389,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
 
         self.assertGreaterEqual(gateway.nudges, 1)
         self.assertEqual([300, 900], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
         self.assertEqual([], [name for name in ("status", "progress", "error")
                               if hasattr(scanner, name)])
@@ -485,8 +488,11 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             scanner.run()
 
         self.assertGreaterEqual(gateway.hops, 1)
-        self.assertEqual([1800], [event.frame for event in signals.markers])
-        self.assertEqual([2], [event.session_num for event in signals.markers])
+        # The unselected S0 marker ahead of the scan start must not cross the
+        # seam; both selected Sessions produce markers.
+        self.assertEqual([900, 1200], [event.frame for event in signals.markers])
+        self.assertEqual([1, 2], [event.session_num for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual((1, 2), signals.completed[0].sessions_considered)
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
 
@@ -503,6 +509,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             scanner.run()
 
         self.assertEqual([900], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual((2,), signals.completed[0].sessions_considered)
 
     def test_replay_tape_restore_stays_inside_the_implementation(self):
@@ -565,6 +572,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
         signals = connect_signals(scanner)
         with seam(FallbackGateway()):
             scanner.run()
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_FALLBACK_STOP, signals.completed[0].stop_reason)
 
     def test_stop_reason_limit_reached(self):
