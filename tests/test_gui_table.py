@@ -30,6 +30,14 @@ from PySide6.QtWidgets import (
 from app.core.detector import SURFACE_OFF_TRACK, SURFACE_ON_TRACK
 from app.core.event_identity import make_event_id
 from app.core.models import Incident, TelemetrySample
+from app.core.replay_marker_scan import (
+    STOP_CANCELLED,
+    STOP_END_OF_TAPE,
+    STOP_ERROR,
+    STOP_FALLBACK_STOP,
+    STOP_LIMIT_REACHED,
+    ReplayMarkerScanResult,
+)
 from app.core.settings import AppSettings
 from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
@@ -84,6 +92,26 @@ class _FakeScanner:
 
     def stop(self):
         return None
+
+    def isRunning(self):
+        return False
+
+
+class _FakeReplayMarkerScan:
+    """ReplayMarkerScan double: markers arrive before one completion record."""
+
+    def __init__(self, *args, **kwargs):
+        self.selected_session_nums = kwargs.get("selected_session_nums")
+        self.marker_found = _GuiSignal()
+        self.completed = _GuiSignal()
+        self.started = False
+        self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
 
     def isRunning(self):
         return False
@@ -1307,6 +1335,95 @@ class EventTableTests(unittest.TestCase):
         self.window._update_controls()
         self.assertTrue(self.window.record_btn.isEnabled())
 
+    def test_official_scan_adds_rows_live_and_completion_does_not_duplicate(self):
+        self.window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"},
+            ],
+        })
+        marker = self._marker(frame=100, session_num=2, time=1.0)
+        scanners = []
+
+        def scan_factory(*args, **kwargs):
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        logs = []
+        self.window._log = logs.append
+        with patch.object(main_window_module, "ReplayMarkerScan", scan_factory), \
+                patch.object(main_window_module, "_fetch_driver_names", return_value={}):
+            self.window._start_official_scan()
+            self.assertEqual(0, self.window.table.rowCount())
+
+            scanners[0].marker_found.emit(marker)
+            # The row exists before any completion record arrives.
+            self.assertEqual(1, self.window.table.rowCount())
+            self.assertEqual([marker.event_id], [
+                self.window.table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+                for row in range(self.window.table.rowCount())
+            ])
+            self.assertEqual(["Found 1 replay marker(s)…"], logs[-1:])
+            self.assertTrue(scanners[0].started)
+            self.assertEqual({2}, scanners[0].selected_session_nums)
+
+            scanners[0].completed.emit(
+                ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,))
+            )
+
+        # Completion carries no Events and must never re-add the marker.
+        self.assertEqual(1, self.window.table.rowCount())
+        self.assertEqual([marker], self.window.incidents)
+        self.assertEqual(1, logs.count("Found 1 replay marker(s)…"))
+        self.assertEqual("Replay markers ready", self.window.connection_status.text())
+        self.assertEqual(100, self.window.progress.value())
+
+    def test_official_scan_stop_reason_selects_status_without_rewriting_rows(self):
+        self.window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"},
+            ],
+        })
+        scanners = []
+
+        def scan_factory(*args, **kwargs):
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        cases = (
+            (STOP_END_OF_TAPE, "Replay markers ready", ""),
+            (STOP_FALLBACK_STOP, "Replay markers ready", ""),
+            (STOP_LIMIT_REACHED, "Replay marker limit reached", ""),
+            (STOP_CANCELLED, "Scan cancelled", ""),
+            (STOP_ERROR, "Replay marker scan failed", "SDK unavailable"),
+        )
+        with patch.object(main_window_module, "ReplayMarkerScan", scan_factory), \
+                patch.object(main_window_module, "_fetch_driver_names", return_value={}), \
+                patch.object(main_window_module.QMessageBox, "warning") as warning:
+            for index, (stop_reason, expected_status, error) in enumerate(cases):
+                with self.subTest(stop_reason=stop_reason):
+                    self.window._start_official_scan()
+                    scanners[-1].marker_found.emit(
+                        self._marker(frame=100 + index, session_num=2, time=float(index))
+                    )
+                    rows_before = self.window.table.rowCount()
+                    scanners[-1].completed.emit(
+                        ReplayMarkerScanResult(stop_reason, (2,), error)
+                    )
+
+                    self.assertEqual(expected_status, self.window.connection_status.text())
+                    self.assertEqual(rows_before, self.window.table.rowCount())
+                    self.assertEqual(100, self.window.progress.value())
+
+        warning.assert_called_once_with(self.window, "irHighlights", "SDK unavailable")
+
     def test_discovery_is_additive_and_scoped_to_current_replay_session(self):
         self.window._preflight_checked({
             "connected": True,
@@ -1326,47 +1443,21 @@ class EventTableTests(unittest.TestCase):
 
         scanners = []
 
-        class _Signal:
-            def __init__(self):
-                self._slots = []
+        def scan_factory(*args, **kwargs):
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
 
-            def connect(self, slot):
-                self._slots.append(slot)
-
-            def emit(self, *args):
-                for slot in list(self._slots):
-                    slot(*args)
-
-        class FakeScanner:
-            def __init__(self, *args, **kwargs):
-                self.selected_session_nums = kwargs.get("selected_session_nums")
-                self.status = _Signal()
-                self.incident_found = _Signal()
-                self.progress = _Signal()
-                self.error = _Signal()
-                self.scan_complete = _Signal()
-                self.started = False
-                scanners.append(self)
-
-            def start(self):
-                self.started = True
-
-            def stop(self):
-                return None
-
-            def isRunning(self):
-                return False
-
-        with patch.object(main_window_module, "OfficialIncidentScanner", FakeScanner), \
+        with patch.object(main_window_module, "ReplayMarkerScan", scan_factory), \
                 patch.object(main_window_module, "_fetch_driver_names", return_value={}):
             self.window._start_official_scan()
-            scanners[0].incident_found.emit(first)
-            self.window._official_scan_complete(([first], False))
+            scanners[0].marker_found.emit(first)
+            scanners[0].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,)))
             self.assertEqual(1, self.window.table.rowCount())
 
             self.window._start_official_scan()
-            scanners[1].incident_found.emit(second)
-            self.window._official_scan_complete(([second], False))
+            scanners[1].marker_found.emit(second)
+            scanners[1].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,)))
 
         # Additive: both Events remain.
         self.assertEqual(2, self.window.table.rowCount())
@@ -1419,36 +1510,10 @@ class EventTableTests(unittest.TestCase):
 
         scanners = []
 
-        class _Signal:
-            def __init__(self):
-                self._slots = []
-
-            def connect(self, slot):
-                self._slots.append(slot)
-
-            def emit(self, *args):
-                for slot in list(self._slots):
-                    slot(*args)
-
-        class FakeScanner:
-            def __init__(self, *args, **kwargs):
-                self.selected_session_nums = kwargs.get("selected_session_nums")
-                self.status = _Signal()
-                self.incident_found = _Signal()
-                self.progress = _Signal()
-                self.error = _Signal()
-                self.scan_complete = _Signal()
-                self.started = False
-                scanners.append(self)
-
-            def start(self):
-                self.started = True
-
-            def stop(self):
-                return None
-
-            def isRunning(self):
-                return False
+        def scan_factory(*args, **kwargs):
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
 
         def row_for(event_id):
             for row in range(self.window.table.rowCount()):
@@ -1457,12 +1522,12 @@ class EventTableTests(unittest.TestCase):
                     return row
             self.fail(f"No table row for Event {event_id}")
 
-        with patch.object(main_window_module, "OfficialIncidentScanner", FakeScanner), \
+        with patch.object(main_window_module, "ReplayMarkerScan", scan_factory), \
                 patch.object(main_window_module, "_fetch_driver_names", return_value={}):
             self.window._start_official_scan()
             for event in (marker, spin, other_session):
-                scanners[0].incident_found.emit(event)
-            self.window._official_scan_complete(([marker, spin, other_session], False))
+                scanners[0].marker_found.emit(event)
+            scanners[0].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (1, 2)))
 
             # (a) Every discovered Event has a row: the disabled-source Spin
             # and the Event from another Replay Session are both visible.
@@ -1496,8 +1561,8 @@ class EventTableTests(unittest.TestCase):
             self.assertEqual("Carol", self.window.table.item(other_row, 3).text())
 
             self.window._start_official_scan()
-            scanners[1].incident_found.emit(later_spin)
-            self.window._official_scan_complete(([later_spin], False))
+            scanners[1].marker_found.emit(later_spin)
+            scanners[1].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,)))
             self.assertEqual(4, self.window.table.rowCount())
             later_row = row_for(later_spin_id)
             self.assertTrue(self.window.table.cellWidget(later_row, 0).isChecked())
@@ -1519,8 +1584,8 @@ class EventTableTests(unittest.TestCase):
             fresh_marker.recording_status = "Pending"
             fresh_marker.output_path = None
             self.window._start_official_scan()
-            scanners[2].incident_found.emit(fresh_marker)
-            self.window._official_scan_complete(([fresh_marker], False))
+            scanners[2].marker_found.emit(fresh_marker)
+            scanners[2].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,)))
 
             self.assertEqual(4, self.window.table.rowCount())
             marker_row = row_for(marker_id)
@@ -1561,13 +1626,13 @@ class EventTableTests(unittest.TestCase):
             class FakeRecorder:
                 def __init__(self, events, *args, **kwargs):
                     recorder_calls.append(events)
-                    self.status = _Signal()
-                    self.progress = _Signal()
-                    self.event_done = _Signal()
-                    self.error = _Signal()
-                    self.done = _Signal()
-                    self.cancelled = _Signal()
-                    self.finished = _Signal()
+                    self.status = _GuiSignal()
+                    self.progress = _GuiSignal()
+                    self.event_done = _GuiSignal()
+                    self.error = _GuiSignal()
+                    self.done = _GuiSignal()
+                    self.cancelled = _GuiSignal()
+                    self.finished = _GuiSignal()
 
                 def start(self):
                     return None
@@ -1655,20 +1720,18 @@ class EventTableTests(unittest.TestCase):
         scanners = []
 
         def marker_factory(*args, **kwargs):
-            scanner = _FakeScanner(*args, **kwargs)
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
             scanners.append(scanner)
             return scanner
 
-        with patch.object(main_window_module, "OfficialIncidentScanner", marker_factory), \
+        with patch.object(main_window_module, "ReplayMarkerScan", marker_factory), \
                 patch.object(main_window_module, "_fetch_driver_names", return_value={}):
             self.window._start_official_scan()
             marker_scanner = scanners[0]
-            marker_scanner.incident_found.emit(marker)
-            # Discovery never turns a marker scanner's telemetry samples into
-            # Candidates, even when that signal is exposed.
-            marker_scanner.sample_ready.emit(self._telemetry())
-            marker_scanner.sample_ready.emit(self._candidate_sample())
-            self.window._official_scan_complete(([marker], False))
+            marker_scanner.marker_found.emit(marker)
+            # The marker scan emits only Replay markers; telemetry Candidates
+            # never appear unless the user starts a separate Candidate scan.
+            marker_scanner.completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (0,)))
 
         self.assertEqual(["Replay incident marker"], self._table_kinds())
 
