@@ -98,13 +98,30 @@ class SettingsStoreTests(unittest.TestCase):
             with self.subTest(setting=name):
                 self.assertEqual(getattr(settings, name), getattr(loaded, name))
 
+    def test_empty_settings_json_loads_every_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "settings.json"
+            path.write_text("{}", encoding="utf-8")
+            with patch.dict("os.environ", {
+                "USERPROFILE": str(root / "profile"), "APPDATA": str(root)
+            }):
+                loaded = SettingsStore(path).load()
+
+                self.assertEqual(AppSettings().to_dict(), loaded.to_dict())
+
     def test_old_settings_json_gets_overlay_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "settings.json"
+            root = Path(temporary)
+            path = root / "settings.json"
             path.write_text(
                 json.dumps({"pre_roll": 3.0, "filters": {"near_miss": True}}), encoding="utf-8"
             )
-            loaded = SettingsStore(path).load()
+            with patch.dict("os.environ", {
+                "USERPROFILE": str(root / "profile"), "APPDATA": str(root)
+            }):
+                defaults = AppSettings()
+                loaded = SettingsStore(path).load()
 
         self.assertEqual(3.0, loaded.pre_roll)
         self.assertEqual("", loaded.event_name)
@@ -126,6 +143,29 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(0, loaded.overlay_fps)
         self.assertEqual("race_only", loaded.scan_sessions_mode)
         self.assertEqual([], loaded.scan_session_nums)
+        # Missing non-overlay fields take their defaults too, and the saved
+        # output folder default stays a normal setting (not a per-run prompt).
+        self.assertEqual(defaults.post_roll, loaded.post_roll)
+        self.assertEqual(defaults.output_dir, loaded.output_dir)
+        self.assertEqual(defaults.video_dir, loaded.video_dir)
+        self.assertEqual(defaults.auto_camera, loaded.auto_camera)
+        self.assertEqual(defaults.camera_group, loaded.camera_group)
+        self.assertEqual(defaults.camera_group_name, loaded.camera_group_name)
+        self.assertEqual(defaults.camera_index, loaded.camera_index)
+        self.assertEqual(defaults.race_start_enabled, loaded.race_start_enabled)
+        self.assertEqual(defaults.race_start_auto_detect, loaded.race_start_auto_detect)
+        self.assertEqual(defaults.race_start_camera_group, loaded.race_start_camera_group)
+        self.assertEqual(defaults.race_start_camera_index, loaded.race_start_camera_index)
+        self.assertEqual(defaults.race_start_corner_mode, loaded.race_start_corner_mode)
+        self.assertEqual(defaults.race_start_handoff, loaded.race_start_handoff)
+        self.assertEqual(defaults.race_start_search_seconds, loaded.race_start_search_seconds)
+        for name in (
+            "race_start", "replay_marker", "player_incident", "spin", "crash", "offtrack"
+        ):
+            with self.subTest(filter=name):
+                self.assertEqual(defaults.filters[name], loaded.filters[name])
+        # The one filter the old file did specify is preserved.
+        self.assertTrue(loaded.filters["near_miss"])
 
     def test_overlay_values_are_clamped_to_supported_ranges(self):
         loaded = AppSettings.from_dict({

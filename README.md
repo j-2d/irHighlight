@@ -94,7 +94,7 @@ The **Build Windows exe** GitHub Actions workflow runs the tests and builds the 
 3. Click **Find replay markers** to collect iRacing's Replay markers.
 4. Optionally click **Add race start event**. Use **Mark race start** / **Mark first corner** for manual overrides, or leave auto-detect enabled for a heuristic Race start / First-corner pass.
 5. Review the Event table. Optionally click **Find candidates** to add more Candidates.
-6. Adjust Pre-roll, Post-roll, output folder, Native video folder, and camera settings. For a Race start, set the far camera group/index.
+6. Adjust Pre-roll, Post-roll, output folder, Native video folder, and camera settings. For a Race start, set the far camera group/index. Changes are saved immediately; there is no separate save action. Settings controls are locked while a Recording run is active.
 7. In **Overlay**, set the **Video title** (the detected track name is used when blank), Intro length, B-roll camera/length, leaderboard rows, and font family/folder. Edit the **Drivers** cell of any Event to add comma-separated names for its lower-third.
 8. Select the Events you want and click **Record selected native clips**.
 
@@ -128,6 +128,8 @@ The B-roll Intro is recorded in real time with iRacing's own recorder, so its co
 
 ## Settings and safety
 
-Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory.
+Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory. Every change is persisted immediately as you make it, with no separate save action or button. The output folder is one of these saved settings, so it is not requested again on each Recording run. Settings files from earlier versions load with defaults for any newly introduced fields.
+
+While a Recording run is active, the settings controls are disabled and become available again when the run ends, so a run cannot be changed mid-flight.
 
 This tool sends only supported broadcast commands to iRacing through its supported broadcast interface. iRacing's recorder is the only video source: the app does not decode the replay file or synthesize footage, and it does not use keyboard automation for replay playback or video capture. Still, native capture can consume significant disk, CPU, and GPU resources; test a short replay first.
