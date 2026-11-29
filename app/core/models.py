@@ -96,6 +96,26 @@ class Incident:
         return data
 
 
+def replay_order_key(event: Incident) -> tuple[int, int]:
+    """Replay position used to keep Events in replay order.
+
+    Events are expected to be discovered in replay order, but a scan can
+    finish after another one has already added later Events (for example,
+    adding the race start after finding telemetry Candidates). Ordering by
+    Session and frame keeps those late arrivals in their true position.
+    Events without a frame (saved by the pre-frame MVP) fall back to a
+    frame derived from session time, matching the recorder's seek logic.
+    An unknown Session is treated as session 0 rather than sorted ahead of
+    every known Session. The review table and the recorder share this key so
+    they cannot drift apart.
+    """
+
+    session = int(event.session_num or 0)
+    frame = (max(0, int(event.frame)) if event.frame is not None
+             else max(0, round(event.time * 60)))
+    return session, frame
+
+
 @dataclass
 class StandingRow:
     car_idx: int

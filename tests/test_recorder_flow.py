@@ -817,6 +817,118 @@ class NativeRecorderTests(RecorderTestCase):
             self.assertIsNone(manifest["final_output"])
             self.assertEqual([str(path) for path in recorder._clips], manifest["clips"])
 
+    def test_selected_events_are_recorded_in_replay_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            output = root / "output"
+            gateway = FakeGateway(video_dir=video_dir)
+            # Supplied in discovery order, not replay order.
+            discovered = [make_incident(1_800), make_incident(600), make_incident(1_200)]
+            recorder = NativeRecorder(
+                discovered, 0.0, 0.0, str(output), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            emitted = []
+            statuses = []
+            recorder.event_done.connect(
+                lambda event: emitted.append((event.frame, event.output_path))
+            )
+            recorder.status.connect(statuses.append)
+
+            recorder.run()
+
+            self.assertEqual([600, 1_200, 1_800], [frame for frame, _path in emitted])
+            for index, (_frame, path) in enumerate(emitted, 1):
+                destination = Path(path)
+                self.assertTrue(destination.name.startswith(f"clip_{index:03d}_"))
+                self.assertTrue(destination.is_file())
+            self.assertIn(
+                "Recording selected Events in replay order: frame 600, 1,200, 1,800.",
+                statuses,
+            )
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [f"clip_{index:03d}_" for index in range(1, 4)],
+                [Path(path).name[:9] for path in manifest["clips"]],
+            )
+            self.assertEqual("success", manifest["run_status"])
+
+    def test_status_log_reports_skipped_events_and_native_only_presentation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            output = root / "output"
+            excluded = make_incident(1_200)
+            excluded.include = False
+            incidents = [make_incident(600), excluded, make_incident(1_800)]
+            recorder = NativeRecorder(
+                incidents, 0.0, 0.0, str(output), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: FakeGateway(video_dir=video_dir),
+            )
+            statuses = []
+            errors = []
+            recorder.status.connect(statuses.append)
+            recorder.error.connect(errors.append)
+            self.force_no_ffmpeg()
+
+            recorder.run()
+
+            self.assertIn(
+                "Skipped Event (Include off): frame 1200, Replay incident marker.",
+                statuses,
+            )
+            self.assertEqual("Pending", excluded.recording_status)
+            self.assertTrue(any("B-roll skipped" in line for line in statuses))
+            self.assertTrue(any("plain title sequence" in line for line in statuses))
+            self.assertIn(
+                "Overlay stage skipped: Native-only (diagnostic) mode produces no Final video.",
+                statuses,
+            )
+            # A failed promised stage is a logged error, never a silent skip.
+            self.assertTrue(any("FFmpeg was not found" in line for line in statuses))
+            self.assertEqual(1, len(errors))
+            self.assertEqual("Recorded", incidents[0].recording_status)
+            self.assertEqual("Recorded", incidents[2].recording_status)
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertIsNone(manifest["final_output"])
+
+    def test_one_event_fails_while_another_is_recorded_in_a_failed_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            output = root / "output"
+            first = make_incident(600)
+            second = make_incident(1_200)
+            gateway = SecondEventFailureGateway(video_dir)
+            recorder = NativeRecorder(
+                [first, second], 0.0, 0.0, str(output), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            emitted = []
+            errors = []
+            done = []
+            recorder.event_done.connect(lambda event: emitted.append(event.frame))
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+
+            recorder.run()
+
+            self.assertEqual([600, 1_200], emitted)
+            self.assertEqual("Recorded", first.recording_status)
+            self.assertEqual("Failed", second.recording_status)
+            self.assertEqual([1_200], gateway.failed_frames)
+            self.assertEqual(1, len(errors))
+            self.assertEqual([], done)
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertIsNone(manifest["final_output"])
+            self.assertFalse((output / "highlights.mp4").exists())
+            self.assertTrue(Path(first.output_path).is_file())
+
     def test_records_from_fallback_when_saved_video_folder_is_the_old_default(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -877,6 +989,8 @@ class NativeRecorderTests(RecorderTestCase):
                          description="one", frame=600),
                 Incident(time=20.0, kind="Replay incident marker", severity="Official",
                          description="two", frame=1_200),
+                Incident(time=30.0, kind="Replay incident marker", severity="Official",
+                         description="excluded", frame=1_800, include=False),
             ]
             recorder = NativeRecorder(
                 incidents, pre_roll=0.0, post_roll=0.0,
@@ -885,8 +999,12 @@ class NativeRecorderTests(RecorderTestCase):
             )
             cancelled = []
             statuses = []
+            emitted = []
             recorder.cancelled.connect(cancelled.append)
             recorder.status.connect(statuses.append)
+            recorder.event_done.connect(lambda event: emitted.append(
+                (event.frame, event.recording_status)
+            ))
 
             original_record = recorder._record_one
 
@@ -913,9 +1031,57 @@ class NativeRecorderTests(RecorderTestCase):
         self.assertEqual([str(combined)], cancelled)
         self.assertEqual([], done)
         self.assertEqual([], errors)
-        self.assertTrue(any("Highlight output created" in s for s in statuses))
+        self.assertTrue(any("Combined video created" in s for s in statuses))
+        self.assertFalse(any("Highlight output created" in s for s in statuses))
         self.assertEqual("stopped", manifest["run_status"])
         self.assertIsNone(manifest["final_output"])
+        # The unrecorded selected Event is Stopped; excluded Events are not.
+        self.assertEqual("Recorded", incidents[0].recording_status)
+        self.assertEqual("Stopped", incidents[1].recording_status)
+        self.assertEqual("Pending", incidents[2].recording_status)
+        self.assertEqual([(600, "Recorded"), (1_200, "Stopped")], emitted)
+
+    def test_close_failure_is_logged_and_late_stop_does_not_report_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            class CloseFailureGateway(FakeGateway):
+                def close(self):
+                    raise IRacingConnectionError("close rejected")
+
+            gateway = CloseFailureGateway(video_dir=root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+            )
+            original_combine = recorder._combine_clips
+
+            def combine_then_stop(*args, **kwargs):
+                result = original_combine(*args, **kwargs)
+                recorder._stop = True
+                return result
+
+            recorder._combine_clips = combine_then_stop
+            statuses = []
+            done = []
+            cancelled = []
+            recorder.status.connect(statuses.append)
+            recorder.done.connect(done.append)
+            recorder.cancelled.connect(cancelled.append)
+
+            recorder.run()
+
+            self.assertIn(
+                "Could not close the iRacing connection after the run: close rejected",
+                statuses,
+            )
+            self.assertEqual([], done)
+            self.assertEqual(1, len(cancelled))
+            manifest_path = root / "output" / "highlight_manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual("stopped", manifest["run_status"])
 
     def test_recording_starts_before_incident_and_ends_after_it(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1599,6 +1765,66 @@ class OverlayGateway(FakeGateway):
         super().start_video_capture()
 
 
+class PlayingReplayGateway(OverlayGateway):
+    """Replay was playing at a known frame/camera before the run started.
+
+    The snapshot read must not advance the head: iRacing reports the frame the
+    user left the replay on, and that is what the run has to restore.
+    """
+
+    def __init__(self, video_dir: Path | None = None, *, fail_restore_seek=False,
+                 fail_camera_state=False):
+        super().__init__(video_dir=video_dir)
+        self.frame = 900
+        self.playing = True
+        self.values = {
+            "CamCameraState": 0x0021,
+            "CamGroupNumber": 3,
+            "CamCameraNumber": 2,
+            "CamCarIdx": 4,
+        }
+        self.fail_restore_seek = fail_restore_seek
+        self.fail_camera_state = fail_camera_state
+        self.restore_seek_failures = 0
+        self._snapshot_read = False
+
+    def replay_state(self) -> ReplayState:
+        if not self._snapshot_read:
+            self._snapshot_read = True
+            return ReplayState(
+                frame=self.frame, frame_end=self.total_frames - self.frame,
+                session_time=self.frame / 60.0, session_num=0,
+                is_playing=True, camera_car_idx=self.camera_car_idx,
+            )
+        return super().replay_state()
+
+    def seek_absolute_frame(self, frame: int) -> None:
+        if self.fail_restore_seek and frame == 900:
+            self.restore_seek_failures += 1
+            raise IRacingConnectionError("restore seek rejected")
+        super().seek_absolute_frame(frame)
+
+    def set_camera_state(self, state: int) -> None:
+        if self.fail_camera_state:
+            raise IRacingConnectionError("camera state rejected")
+        super().set_camera_state(state)
+
+
+class SecondEventFailureGateway(OverlayGateway):
+    """Native capture fails for the Event at one specific replay frame."""
+
+    def __init__(self, video_dir: Path | None = None, *, fail_frame=1_200):
+        super().__init__(video_dir=video_dir)
+        self.fail_frame = fail_frame
+        self.failed_frames: list[int] = []
+
+    def start_video_capture(self) -> None:
+        if self.frame == self.fail_frame:
+            self.failed_frames.append(self.frame)
+            raise IRacingConnectionError("capture rejected")
+        super().start_video_capture()
+
+
 class SamplingGateway(FakeGateway):
     """Advances replay frames and rotates the leader every other poll."""
 
@@ -1728,6 +1954,98 @@ class OverlayRecorderTests(RecorderTestCase):
             self.assertFalse(gateway.capture_active)
             self.assertTrue(any("unavailable" in line.lower() for line in statuses))
 
+    def test_successful_run_restores_replay_position_and_camera_found_before_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = PlayingReplayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1_200)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            done = []
+            errors = []
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual(1, len(done))
+            self.assertEqual(900, gateway.frame)
+            self.assertTrue(gateway.playing)
+            self.assertIn(("state", 0x21), gateway.camera_calls)
+            self.assertIn(("car", 4, 3, 2), gateway.camera_calls)
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("success", manifest["run_status"])
+
+    def test_stop_safely_restores_replay_position_and_camera_without_resuming_playback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = PlayingReplayGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1_200)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+            )
+            original_record = recorder._record_one
+
+            def record_and_stop(*args, **kwargs):
+                clip = original_record(*args, **kwargs)
+                recorder._stop = True
+                return clip
+
+            recorder._record_one = record_and_stop
+            cancelled = []
+            recorder.cancelled.connect(cancelled.append)
+
+            recorder.run()
+
+            self.assertEqual(1, len(cancelled))
+            self.assertEqual(900, gateway.frame)
+            self.assertFalse(gateway.playing)
+            self.assertIn(("state", 0x21), gateway.camera_calls)
+            self.assertIn(("car", 4, 3, 2), gateway.camera_calls)
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("stopped", manifest["run_status"])
+
+    def test_cleanup_restore_failures_are_logged_without_failing_the_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = PlayingReplayGateway(
+                root / "videos", fail_restore_seek=True, fail_camera_state=True
+            )
+            recorder = NativeRecorder(
+                [make_incident(600)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+            )
+            statuses = []
+            errors = []
+            done = []
+            recorder.status.connect(statuses.append)
+            recorder.error.connect(errors.append)
+            recorder.done.connect(done.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual(1, len(done))
+            self.assertEqual(1, gateway.restore_seek_failures)
+            self.assertIn(
+                "Could not restore replay position after the run: restore seek rejected",
+                statuses,
+            )
+            self.assertIn(
+                "Could not restore the camera state after the run: camera state rejected",
+                statuses,
+            )
+            # A rejected camera-state broadcast does not skip the car camera.
+            self.assertIn(("car", 4, 3, 2), gateway.camera_calls)
+            manifest = json.loads((root / "output" / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("success", manifest["run_status"])
+
     def test_sampler_runs_inside_the_existing_replay_poll_loop(self):
         recorder = NativeRecorder([], 0.0, 0.0, "", video_dir="", settle_seconds=0.0)
         gateway = SamplingGateway()
@@ -1806,8 +2124,134 @@ class OverlayRecorderTests(RecorderTestCase):
             recorder._combine_clips = stop_during_combine
             with patch.object(recorder, "_post_combine", wraps=recorder._post_combine) as hook:
                 recorder.run()
-            self.assertEqual(2, hook.call_count)
-            self.assertTrue(any(call.kwargs.get("force") for call in hook.call_args_list))
+            # A stop detected immediately after the combine gets exactly one
+            # forced presentation pass, never a non-forced call that could
+            # mistake the Combined video for a Final video.
+            self.assertEqual(1, hook.call_count)
+            self.assertTrue(hook.call_args.kwargs.get("force", False))
+
+    def test_stop_between_combine_and_presentation_reports_the_final_video(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            final = output / "highlights.mp4"
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1_200)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=True,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            original_combine = recorder._combine_clips
+
+            def combine_then_stop(*args, **kwargs):
+                result = original_combine(*args, **kwargs)
+                recorder._stop = True
+                return result
+
+            recorder._combine_clips = combine_then_stop
+
+            def fake_render_all(self, plan, incidents, broll, raw, sample_clip=None):
+                final.write_bytes(b"Final video")
+                return RenderResult(True, True, [], True, str(final), "")
+
+            cancelled = []
+            statuses = []
+            done = []
+            errors = []
+            recorder.cancelled.connect(cancelled.append)
+            recorder.status.connect(statuses.append)
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+            with patch.object(recorder_module.OverlayRenderer, "render_all", fake_render_all):
+                recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertEqual([], done)
+            self.assertEqual([str(final)], cancelled)
+            self.assertTrue(final.is_file())
+            self.assertIn(f"Final video created: {final}", statuses)
+            self.assertFalse(any("Highlight output created" in s for s in statuses))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("stopped", manifest["run_status"])
+            self.assertEqual(str(final), manifest["final_output"])
+            self.assertEqual("success", manifest["stages"]["presentation"])
+
+    def test_stop_between_combine_and_presentation_without_a_final_video_explains_the_skip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1_200)], 0.0, 0.0, str(output),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: OverlayGateway(root / "videos"),
+                overlay_enabled=True,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            original_combine = recorder._combine_clips
+
+            def combine_then_stop(*args, **kwargs):
+                result = original_combine(*args, **kwargs)
+                recorder._stop = True
+                return result
+
+            recorder._combine_clips = combine_then_stop
+            cancelled = []
+            statuses = []
+            done = []
+            errors = []
+            recorder.cancelled.connect(cancelled.append)
+            recorder.status.connect(statuses.append)
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+            failed = RenderResult(attempted=True, error="no libass")
+            with patch.object(recorder_module.OverlayRenderer, "render_all", return_value=failed):
+                recorder.run()
+
+            self.assertEqual(1, len(errors))
+            self.assertEqual([], done)
+            self.assertEqual(1, len(cancelled))
+            self.assertFalse((output / "highlights.mp4").exists())
+            self.assertTrue(any(
+                "Overlay stage skipped or failed; no Final video was created." in s
+                for s in statuses
+            ))
+            self.assertTrue(any("Overlay presentation failed" in s for s in statuses))
+            self.assertTrue(any("Combined video created:" in s for s in statuses))
+            self.assertFalse(any("Highlight output created" in s for s in statuses))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("failed", manifest["run_status"])
+            self.assertIsNone(manifest["final_output"])
+            self.assertEqual(cancelled[0], manifest["combined_output"])
+            self.assertTrue(Path(manifest["combined_output"]).is_file())
+
+    def test_missing_camera_telemetry_skips_restore_broadcasts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            class NoCameraValuesGateway(FakeGateway):
+                """A gateway with camera broadcasts but no camera telemetry."""
+
+                def __init__(self, video_dir):
+                    super().__init__(video_dir=video_dir)
+                    self.camera_calls = []
+
+                def set_camera_state(self, state):
+                    self.camera_calls.append(("state", state))
+
+                def set_car_camera(self, car_idx, group, camera):
+                    self.camera_calls.append(("car", car_idx, group, camera))
+
+            gateway = NoCameraValuesGateway(root / "videos")
+            recorder = NativeRecorder(
+                [make_incident(600)], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, auto_camera=False,
+            )
+            recorder.run()
+
+            self.assertEqual([], gateway.camera_calls)
+            self.assertNotIn(("car", None, 1, 0), gateway.calls)
 
     def test_single_clip_combine_uses_the_render_hook(self):
         with tempfile.TemporaryDirectory() as temporary:

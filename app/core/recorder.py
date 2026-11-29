@@ -12,7 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 from .ffmpeg import find_ffmpeg
 from .manifest import CURRENT_SCHEMA_VERSION
-from .models import ClipOverlay, Incident, RenderPlan, ReplayState
+from .models import ClipOverlay, Incident, RenderPlan, ReplayState, replay_order_key
 from .overlay_renderer import OverlayRenderer
 from .sdk_client import (
     IRacingConnectionError,
@@ -28,6 +28,9 @@ from .standings import StandingsSampler
 # iRacing writes WMV by default; include the other common container types so
 # a configured third-party encoder or renamed clip is still detected.
 VIDEO_EXTENSIONS = {".wmv", ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".mpeg", ".mpg"}
+
+# Distinguishes an absent camera reading from a real zero in replay telemetry.
+_CAMERA_VALUE_MISSING = object()
 
 
 class NativeVideoWatcher:
@@ -539,28 +542,71 @@ class NativeRecorder(QThread):
             self.status.emit(f"Clip {index}/{total}: handoff camera failed ({exc}); keeping current camera.")
             return {"handoff": handoff, "handoff_applied": False, "handoff_error": str(exc)}
     @staticmethod
-    def _camera_snapshot(gateway: IRacingGateway) -> dict[str, int]:
-        """Read the current camera state so a B-roll pass can restore it."""
+    def _camera_snapshot(gateway: IRacingGateway) -> dict[str, int | None]:
+        """Read the camera state so B-roll and the whole run can restore it.
 
-        def read(key: str, default: int = 0) -> int:
+        Missing telemetry is ``None``, not a plausible default such as zero, so
+        a gateway that cannot report the camera is not sent invented broadcasts.
+        """
+
+        def read(key: str) -> int | None:
             method = getattr(gateway, "value", None)
-            raw = default
-            if callable(method):
-                try:
-                    raw = method(key, default)
-                except Exception:
-                    raw = default
+            if not callable(method):
+                return None
+            try:
+                raw = method(key, _CAMERA_VALUE_MISSING)
+            except Exception:
+                return None
+            if raw is _CAMERA_VALUE_MISSING or raw is None:
+                return None
             try:
                 return int(raw)
             except (TypeError, ValueError):
-                return default
+                return None
 
         return {
-            "state": read("CamCameraState", 0),
-            "group": read("CamGroupNumber", 1),
-            "camera": read("CamCameraNumber", 0),
-            "car_idx": read("CamCarIdx", -1),
+            "state": read("CamCameraState"),
+            "group": read("CamGroupNumber"),
+            "camera": read("CamCameraNumber"),
+            "car_idx": read("CamCarIdx"),
         }
+
+    def _restore_camera(
+        self, gateway: IRacingGateway, saved: dict[str, int | None], *, scope: str,
+        group_fallback: int | None = None,
+    ) -> None:
+        """Best-effort camera restoration, logging every failure it meets.
+
+        Missing readings are skipped rather than broadcast as defaults. Simple
+        gateways may not expose every broadcast; ``getattr`` guards keep those
+        calls optional while still restoring what the gateway supports.
+        """
+
+        fallback = self.camera_group if group_fallback is None else group_fallback
+        state = saved["state"]
+        if state is not None:
+            method = getattr(gateway, "set_camera_state", None)
+            if callable(method):
+                try:
+                    method(state)
+                except Exception as exc:
+                    self.status.emit(f"Could not restore the camera state {scope}: {exc}")
+
+        car_idx = saved["car_idx"]
+        group = saved["group"]
+        camera = saved["camera"]
+        if any(value is not None for value in (car_idx, group, camera)):
+            method = getattr(gateway, "set_car_camera", None)
+            if callable(method):
+                args = (
+                    car_idx if car_idx is not None and car_idx >= 0 else None,
+                    group if group is not None and group >= 1 else fallback,
+                    max(0, camera) if camera is not None else 0,
+                )
+                try:
+                    method(*args)
+                except Exception as exc:
+                    self.status.emit(f"Could not restore the car camera {scope}: {exc}")
 
     def _record_broll(
         self, gateway: IRacingGateway, watchers: list[tuple[NativeVideoWatcher, Path]]
@@ -572,6 +618,10 @@ class NativeRecorder(QThread):
         """
 
         if not self.broll_enabled:
+            self.status.emit(
+                "B-roll skipped: B-roll is disabled in settings; "
+                "the Intro will use a plain title sequence."
+            )
             return None
         self.broll_path = None
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -691,20 +741,9 @@ class NativeRecorder(QThread):
                     gateway.set_ui_hidden(False)
                 except Exception as exc:
                     self.status.emit(f"Could not restore iRacing overlay after B-roll: {exc}")
-            for name, method_name, args in (
-                ("camera state", "set_camera_state", (saved["state"],)),
-                ("car camera", "set_car_camera",
-                 (saved["car_idx"] if saved["car_idx"] >= 0 else None,
-                  saved["group"] if saved["group"] >= 1 else self.broll_camera_group,
-                  max(0, saved["camera"]))),
-            ):
-                method = getattr(gateway, method_name, None)
-                if not callable(method):
-                    continue
-                try:
-                    method(*args)
-                except Exception as exc:
-                    self.status.emit(f"Could not restore the {name} after B-roll: {exc}")
+            self._restore_camera(
+                gateway, saved, scope="after B-roll", group_fallback=self.broll_camera_group
+            )
 
     def _record_one(
         self,
@@ -982,6 +1021,9 @@ class NativeRecorder(QThread):
             return raw_output
         if self.output_mode == "native_only":
             self.stages["presentation"] = "skipped"
+            self.status.emit(
+                "Overlay stage skipped: Native-only (diagnostic) mode produces no Final video."
+            )
             return raw_output
         if self._overlay_rendered:
             return self.final_output
@@ -1244,11 +1286,14 @@ class NativeRecorder(QThread):
 
     def run(self) -> None:
         gateway: IRacingGateway | None = None
-        final_output: Path | None = None
+        # ``output_path`` is the preserved/presented path reported to the GUI.
+        # Only ``self.final_output`` is ever an overlaid Final video.
+        output_path: Path | None = None
         combined: Path | None = None
         failed = False
         error_emitted = False
         original_state = None
+        saved_camera: dict[str, int | None] | None = None
 
         def report_failure(message: str) -> None:
             nonlocal failed, error_emitted
@@ -1278,16 +1323,52 @@ class NativeRecorder(QThread):
                     self.failure_message
                     or "Overlay presentation failed; no Final video was created."
                 )
-            elif final_output is None:
+            elif self.output_mode == "overlays" and self.final_output is None:
                 report_failure(
                     self.failure_message
-                    or "No promised output was produced; the Recording run is not a success."
+                    or "No Final video was created; the Recording run is not a success."
                 )
 
+        def finish_stopped_run(combined_path: Path | None) -> Path | None:
+            """Give Stop safely one forced Overlay pass and report what exists."""
+
+            self._post_combine(combined_path, force=True)
+            if self.final_output is not None:
+                self.status.emit(f"Final video created: {self.final_output}")
+                return self.final_output
+            if self.output_mode == "overlays":
+                # _post_combine logs the detailed failure; make the missing
+                # promised output explicit in the human-readable status log.
+                self.status.emit(
+                    "Overlay stage skipped or failed; no Final video was created. "
+                    "The Combined video and Native clips were preserved."
+                )
+            if combined_path is not None:
+                self.status.emit(f"Combined video created: {combined_path}")
+                return combined_path
+            self.status.emit(
+                f"Recording stopped safely. Native clips were preserved in: {self.output_dir}"
+            )
+            return None
+
         try:
-            selected = [incident for incident in self.incidents if incident.include]
+            # Sort only the run's selection: the review table and the Run
+            # manifest keep their own discovery order. ``sorted`` is stable,
+            # so Events sharing a replay position stay in discovery order.
+            selected = sorted(
+                (incident for incident in self.incidents if incident.include),
+                key=replay_order_key,
+            )
             if not selected:
                 raise RuntimeError("No incidents are selected.")
+            order = ", ".join(f"{self._event_frame(event):,}" for event in selected)
+            self.status.emit(f"Recording selected Events in replay order: frame {order}.")
+            for event in self.incidents:
+                if not event.include:
+                    self.status.emit(
+                        f"Skipped Event (Include off): frame {self._event_frame(event)}, "
+                        f"{event.kind}."
+                    )
             self.output_dir.mkdir(parents=True, exist_ok=True)
             self.video_dir.mkdir(parents=True, exist_ok=True)
             watchers = [(NativeVideoWatcher(self.video_dir), self.video_dir)]
@@ -1303,6 +1384,9 @@ class NativeRecorder(QThread):
                 raise IRacingConnectionError(
                     "No replay is loaded. Launch the replay in iRacing and remain out of the car."
                 )
+            # Capture the camera before B-roll or any Event clip changes it so
+            # the whole Recording run can put iRacing back as it found it.
+            saved_camera = self._camera_snapshot(gateway)
             info = getattr(gateway, "track_info", None)
             if callable(info):
                 try:
@@ -1368,45 +1452,40 @@ class NativeRecorder(QThread):
                         "Recording stopped safely. Combining completed Native clips into a Combined video…"
                     )
                     combined = self._combine_clips(force=True)
-                    final_output = self._post_combine(combined, force=True)
-                    if final_output:
-                        self.status.emit(f"Highlight output created: {final_output}")
-                    else:
-                        self.status.emit(
-                            f"Recording cancelled. Native clips were preserved in: {self.output_dir}"
-                        )
+                    output_path = finish_stopped_run(combined)
                 else:
-                    self.status.emit("Recording cancelled. No Native clips were completed.")
+                    self.status.emit("Recording stopped safely. No Native clips were completed.")
             else:
                 combined = self._combine_clips()
-                final_output = self._post_combine(combined)
                 if self._stop:
+                    # Stop arrived after the combine but before presentation.
+                    # A forced pass is the only path to a real Final video.
                     self.was_cancelled = True
-                    if self._clips and not final_output:
-                        self.status.emit(
-                            "Recording stopped safely. Combining completed Native clips into a Combined video…"
-                        )
-                        final_output = self._post_combine(
-                            self._combine_clips(force=True), force=True
-                        )
-                    if final_output:
-                        self.status.emit(f"Highlight output created: {final_output}")
-                    elif self._clips:
-                        self.status.emit(
-                            f"Recording cancelled. Native clips were preserved in: {self.output_dir}"
-                        )
-                elif final_output and self.output_mode == "native_only":
                     self.status.emit(
-                        f"Native-only (diagnostic) run: the Combined video is at {final_output}."
+                        "Recording stopped safely. Presenting the completed Native clips…"
                     )
-                elif not final_output and self._clips:
-                    self.status.emit(
-                        f"Native clips were preserved in: {self.output_dir}; "
-                        "no promised output was produced."
-                    )
-
-                if not self.was_cancelled:
-                    check_promised_stages(all_native_clips)
+                    output_path = finish_stopped_run(combined)
+                else:
+                    output_path = self._post_combine(combined)
+                    if self._stop:
+                        self.was_cancelled = True
+                        # A stop during presentation is honoured once a real
+                        # Final video exists; otherwise retry the forced pass.
+                        if self.final_output is None:
+                            output_path = finish_stopped_run(combined)
+                        else:
+                            output_path = self.final_output
+                    else:
+                        if output_path and self.output_mode == "native_only":
+                            self.status.emit(
+                                f"Native-only (diagnostic) run: the Combined video is at {output_path}."
+                            )
+                        elif output_path is None and self._clips:
+                            self.status.emit(
+                                f"Native clips were preserved in: {self.output_dir}; "
+                                "no promised output was produced."
+                            )
+                        check_promised_stages(all_native_clips)
 
             # Stop safely is never a success, but a promised stage that failed
             # during the forced pass must still be reported as a failure.
@@ -1421,19 +1500,44 @@ class NativeRecorder(QThread):
             report_failure(str(exc))
         finally:
             if gateway:
+                # Each restoration step is independent: one rejected broadcast
+                # must not stop the rest, and the log records every failure.
                 try:
                     gateway.pause()
-                    if self._capture_active:
+                except Exception as exc:
+                    self.status.emit(f"Could not pause replay during cleanup: {exc}")
+                if self._capture_active:
+                    try:
                         gateway.end_video_capture()
-                        self._capture_active = False
-                    if original_state is not None:
+                    except Exception as exc:
+                        self.status.emit(f"Could not end native capture during cleanup: {exc}")
+                    self._capture_active = False
+                if original_state is not None:
+                    try:
                         gateway.seek_absolute_frame(original_state.frame)
                         wait_for_frame(gateway, original_state.frame, timeout=3.0)
+                    except Exception as exc:
+                        self.status.emit(f"Could not restore replay position after the run: {exc}")
+                    try:
                         if original_state.is_playing and not self._stop:
                             gateway.play()
-                except Exception:
-                    pass
-                gateway.close()
+                    except Exception as exc:
+                        self.status.emit(f"Could not resume replay playback after the run: {exc}")
+                if saved_camera is not None:
+                    self._restore_camera(gateway, saved_camera, scope="after the run")
+                try:
+                    gateway.close()
+                except Exception as exc:
+                    self.status.emit(f"Could not close the iRacing connection after the run: {exc}")
+            # A Stop safely request can arrive after the output branches have
+            # run; it still decides the outcome and the emitted signal.
+            if self._stop:
+                self.was_cancelled = True
+            if self.was_cancelled:
+                for event in self.incidents:
+                    if event.include and event.recording_status == "Pending":
+                        event.recording_status = "Stopped"
+                        self.event_done.emit(event)
             if failed:
                 self.run_status = "failed"
             elif self.was_cancelled:
@@ -1442,11 +1546,11 @@ class NativeRecorder(QThread):
                 self.run_status = "success"
             try:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
-                self._write_manifest(final_output)
+                self._write_manifest(output_path)
             except Exception as exc:
                 self.status.emit(f"Could not write Run manifest: {exc}")
 
             if self.was_cancelled:
-                self.cancelled.emit(str(final_output or self.output_dir))
+                self.cancelled.emit(str(output_path or self.output_dir))
             elif not failed and not self._stop:
-                self.done.emit(str(final_output or self.output_dir))
+                self.done.emit(str(output_path or self.output_dir))

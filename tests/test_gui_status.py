@@ -1,6 +1,10 @@
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from PySide6.QtCore import QUrl
 
 from app.core.models import Incident
 from app.core.settings import AppSettings
@@ -468,6 +472,7 @@ class ScanStatusTests(unittest.TestCase):
 
         self.assertTrue(recorder.started)
         self.assertIn(failure, window.logs)
+        self.assertEqual(failure, window.logs[-1])
         self.assertEqual("Recording failed • no Final video", window.connection_status.text)
         self.assertNotIn("skipped", window.connection_status.text.lower())
         self.assertNotIn("success", window.connection_status.text.lower())
@@ -499,13 +504,15 @@ class ScanStatusTests(unittest.TestCase):
     def test_done_status_uses_final_video_in_overlay_mode(self):
         window = StubWindow()
         window._record_output_mode = "overlays"
-        window._open_path = lambda path: None
+        opened = []
+        window._open_path = opened.append
         with patch.object(main_window_module.QMessageBox, "information") as information:
             window._record_done("C:/run/highlights.mp4")
 
         self.assertEqual("Recording complete • Final video", window.connection_status.text)
         self.assertTrue(any("Final video" in line for line in window.logs))
         self.assertIn("Final video", information.call_args.args[2])
+        self.assertEqual(["C:/run/highlights.mp4"], opened)
 
     def test_cancelled_status_keeps_a_failed_presentation_visible(self):
         window = StubWindow()
@@ -522,7 +529,8 @@ class ScanStatusTests(unittest.TestCase):
     def test_done_status_reports_native_only_diagnostic_combined_video(self):
         window = StubWindow()
         window._record_output_mode = "native_only"
-        window._open_path = lambda path: None
+        opened = []
+        window._open_path = opened.append
         with patch.object(main_window_module.QMessageBox, "information") as information:
             window._record_done("C:/run/highlights_20261127.mp4")
 
@@ -533,6 +541,59 @@ class ScanStatusTests(unittest.TestCase):
         ))
         self.assertIn("Combined video", information.call_args.args[2])
         self.assertNotIn("Final video", information.call_args.args[2])
+        self.assertEqual([], opened)
+
+    def test_stopped_native_only_does_not_open_the_combined_video(self):
+        window = StubWindow()
+        window._record_output_mode = "native_only"
+        opened = []
+        window._open_path = opened.append
+        with patch.object(main_window_module.QMessageBox, "information"):
+            window._record_cancelled("C:/run/highlights_20261127.mp4")
+
+        self.assertEqual([], opened)
+        self.assertEqual("Recording stopped safely", window.connection_status.text)
+        self.assertEqual(
+            "Recording stopped safely. Preserved output: C:/run/highlights_20261127.mp4",
+            window.logs[-1],
+        )
+
+    def test_stopped_overlays_opens_the_final_video_from_the_recorder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            final = Path(temporary) / "highlights.mp4"
+            final.write_bytes(b"Final video")
+            window = StubWindow()
+            window._record_output_mode = "overlays"
+            window.recorder = SimpleNamespace(final_output=str(final))
+            opened = []
+            window._open_path = opened.append
+            with patch.object(main_window_module.QMessageBox, "information"):
+                window._record_cancelled("C:/run/combined.mp4")
+
+            self.assertEqual([str(final)], opened)
+            self.assertEqual("Recording stopped safely", window.connection_status.text)
+
+    def test_done_opens_the_real_final_video_path_with_a_local_file_url(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            final = Path(temporary) / "highlights.mp4"
+            final.write_bytes(b"Final video")
+            window = StubWindow()
+            window._record_output_mode = "overlays"
+            window._open_path = lambda path: MainWindow._open_path(window, path)
+            with patch.object(main_window_module.QMessageBox, "information"), \
+                    patch.object(main_window_module.QDesktopServices, "openUrl") as open_url:
+                window._record_done(str(final))
+
+            open_url.assert_called_once_with(QUrl.fromLocalFile(str(final)))
+
+    def test_record_error_is_logged_and_sets_the_failure_status(self):
+        window = ErrorDialogWindow()
+        with patch.object(main_window_module.QMessageBox, "warning") as warning:
+            window._record_error("FFmpeg was not found")
+
+        self.assertEqual(["ERROR: FFmpeg was not found"], window.logs)
+        self.assertEqual("Recording failed", window.connection_status.text)
+        warning.assert_called_once_with(window, "irHighlights", "FFmpeg was not found")
 
 
 if __name__ == "__main__":
