@@ -17,7 +17,7 @@ Windows desktop app for finding Events worth keeping in an iRacing replay tape a
 
 The domain terms come from [GLOSSARY.md](GLOSSARY.md); the decisions behind them are in [docs/adr/](docs/adr/).
 
-- **Event**: A row in the review table that the user may select to record. An Event is a Replay marker, a Candidate, or a Race start.
+- **Event**: A row in the review table, the only selection mechanism for a Recording run. An Event is a Replay marker, a Candidate, or a Race start.
 - **Replay marker**: an incident marker iRacing stored in the replay tape. "Official" means only that the marker is present in the tape, not that a steward classified it.
 - **Candidate**: a telemetry-derived Event offered for review because it matches a heuristic. Its kind says why it was created — Spin, Off-track, Possible crash (an acceleration spike), Near-miss candidate (a small longitudinal gap), or Player incident count — and it may be a false positive. A **Candidate threshold** is the per-kind limit that decides whether telemetry produces a Candidate; each affects only its own kind. Spin, Off-track, Possible crash and Player incident count use minimum limits, while Near-miss candidate uses a maximum longitudinal gap.
 - **Race start**: a synthetic Event that marks the race start for a wide opening clip. It is not an incident.
@@ -29,7 +29,7 @@ The domain terms come from [GLOSSARY.md](GLOSSARY.md); the decisions behind them
 
 ## Demo
 
-The Event table lists Replay markers and optional telemetry Candidates; select the Events to record. Screenshots use illustrative replay data and can be regenerated with `docs/media/capture_screenshots.py`.
+The Event table lists every discovered Event — no source toggle or scan scope hides a row — and the **Include** checkbox on each row decides what a Recording run captures. "Optional telemetry Candidates" are optional to discover, not hidden from the table. Screenshots use illustrative replay data and can be regenerated with `docs/media/capture_screenshots.py`.
 
 ![irHighlights review window](docs/media/review-window.png)
 
@@ -93,10 +93,10 @@ The **Build Windows exe** GitHub Actions workflow has two jobs. `Run tests` runs
 2. Open the app and click **Check iRacing** to confirm the live SDK connection and replay state.
 3. Click **Find replay markers** to collect iRacing's Replay markers.
 4. Optionally click **Add race start event**. Use **Mark race start** / **Mark first corner** for manual overrides, or leave auto-detect enabled for a heuristic Race start / First-corner pass.
-5. Review the Event table. Candidate scanning is opt-in: **Find replay markers** never produces Candidates, while the optional **Find candidates** scan is the only one that adds telemetry-derived Candidates. Candidates may still be false positives and remain for review.
+5. Review the Event table. Candidate scanning is opt-in: **Find replay markers** never produces Candidates, while the optional **Find candidates** scan is the only one that adds telemetry-derived Candidates. Source toggles set the **Include** default for Events discovered afterwards and leave existing per-row decisions alone. Scan scope still defaults to the current Session at discovery time. Candidates may still be false positives and remain for review.
 6. Adjust Pre-roll, Post-roll, output folder, Native video folder, camera settings, and the **Candidate thresholds** group. For a Race start, set the far camera group/index. Changes are saved immediately; there is no separate save action. Settings controls, including Candidate thresholds, are locked while a Recording run is active.
 7. In **Overlay**, set the **Video title** (the detected track name is used when blank), Intro length, B-roll camera/length, leaderboard rows, and font family/folder. In **Candidate thresholds**, set Player incident count (minimum increase, default 1), Off-track (minimum consecutive off-track samples, default 1), Spin (minimum yaw rate in rad/s, default 1.15), Possible crash (minimum acceleration spike in g, default 3.0), and Near-miss candidate (maximum lap-fraction gap, default 0.00035). Edit the **Drivers** cell of any Event to add comma-separated names for its lower-third.
-8. Select the Events you want and click **Record selected native clips**.
+8. Set each Event's **Include** checkbox for the Events you want, then click **Record selected native clips**. Inclusion and driver-name edits stay attached to their Event by stable Event identity across rediscovery.
 
 The recorder controls replay position, playback, camera selection, and native capture through iRacing's SDK. Avoid changing replay controls while a Recording run is active. **Stop safely** pauses replay playback and ends native capture before the Recording run completes its output.
 

@@ -184,7 +184,6 @@ class StubWindow:
     _selected_scan_session_nums = MainWindow._selected_scan_session_nums
     _discovery_ready = MainWindow._discovery_ready
     _discovery_unavailable_reason = MainWindow._discovery_unavailable_reason
-    _visible_events = MainWindow._visible_events
 
     def _rebuild_event_table(self):
         return None
