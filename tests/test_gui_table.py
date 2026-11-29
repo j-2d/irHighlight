@@ -49,6 +49,23 @@ class _GuiSignal:
             slot(*args)
 
 
+class _FakePreflightWorker:
+    """Preflight worker double whose signals never fire spontaneously."""
+
+    def __init__(self, *args, **kwargs):
+        self.status = _GuiSignal()
+        self.checked = _GuiSignal()
+        self.error = _GuiSignal()
+        self.finished = _GuiSignal()
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+    def isRunning(self):
+        return False
+
+
 class _FakeScanner:
     """Scanner double exposing all signals a Replay marker/Candidate scan wires."""
 
@@ -90,6 +107,16 @@ class EventTableTests(unittest.TestCase):
             self.window = MainWindow()
         self.addCleanup(self.window.deleteLater)
         self.addCleanup(self.window.close)
+
+    @staticmethod
+    def _root_layout_and_widgets(window):
+        """Return the central QVBoxLayout and its direct child widgets."""
+
+        layout = window.centralWidget().layout()
+        widgets = [
+            layout.itemAt(index).widget() for index in range(layout.count())
+        ]
+        return layout, widgets
 
     @staticmethod
     def _marker(**overrides):
@@ -218,19 +245,26 @@ class EventTableTests(unittest.TestCase):
         self.assertIsNotNone(filters)
         self.assertEqual("Review filters — included Event types", filters.title())
 
-        root_layout = window.centralWidget().layout()
-        root_widgets = [
-            root_layout.itemAt(index).widget()
-            for index in range(root_layout.count())
-        ]
+        _, root_widgets = self._root_layout_and_widgets(window)
         # Docked directly above the review table, not inside the settings grid.
         self.assertEqual(root_widgets.index(filters) + 1, root_widgets.index(window.table))
         grid_host = window.findChild(QWidget, "settingsGrid")
         self.assertNotIn(filters, grid_host.findChildren(QWidget))
 
+        # The live count is the group's visible heading row.
+        heading_row = filters.layout().itemAt(0)
+        self.assertIsInstance(heading_row, QHBoxLayout)
+        self.assertEqual("filterHeadingRow", heading_row.objectName())
+        heading_widgets = [
+            heading_row.itemAt(index).widget()
+            for index in range(heading_row.count())
+        ]
         count = window.findChild(QLabel, "filterCount")
         self.assertIsNotNone(count)
         self.assertIs(count.parent(), filters)
+        self.assertIn(count, heading_widgets)
+        self.assertFalse(count.isHidden())
+        self.assertIn("font-weight: bold", count.styleSheet())
         self.assertEqual("0 of 0 Events included", count.text())
 
         note_text = (
@@ -1812,15 +1846,26 @@ class EventTableTests(unittest.TestCase):
         self.assertTrue(status.isHidden())
         self.assertIn("Check iRacing", status.text())
 
+        # Free-form status text alone cannot change the icon; only the
+        # authoritative connection state can.
         window.connection_status.setText("Checking iRacing…")
         self.assertEqual("Checking iRacing…", status.text())
+        self.assertEqual(glyph, window.connection_icon.text())
+        self.assertIn("not connected", window.connection_icon.accessibleName().casefold())
+
+        window._set_connection_state("checking")
         self.assertNotEqual(glyph, window.connection_icon.text())
         self.assertIn("checking", window.connection_icon.accessibleName().casefold())
         self.assertIn("Checking iRacing", window.connection_icon.toolTip())
 
-        window.connection_status.setText("iRacing connected • replay loaded")
+        window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+        })
         self.assertIn("iRacing connected", window.connection_icon.toolTip())
         self.assertEqual("●", window.connection_icon.text())
+        self.assertIn("connected", window.connection_icon.accessibleName().casefold())
+        self.assertNotIn("not connected", window.connection_icon.accessibleName().casefold())
 
         with patch.object(main_window_module.QMessageBox, "warning"):
             window._preflight_error("SDK unavailable")
@@ -1840,6 +1885,63 @@ class EventTableTests(unittest.TestCase):
                 for label in controls.findChildren(QLabel) if not label.isHidden()
             )
         )
+
+    def test_connection_icon_stays_connected_across_non_connection_statuses(self):
+        window = self.window
+        window._iracing_ready = True
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+
+        for text in (
+            "Scan cancelled",
+            "Native-only (diagnostic) run complete",
+            "Recording failed • no Final video",
+        ):
+            with self.subTest(status=text):
+                window.connection_status.setText(text)
+                self.assertEqual("●", window.connection_icon.text())
+                self.assertIn("#7fd6a0", window.connection_icon.styleSheet())
+                name = window.connection_icon.accessibleName().casefold()
+                self.assertIn("connection status", name)
+                self.assertIn("connected", name)
+                self.assertNotIn("not connected", name)
+                self.assertNotIn("unavailable", name)
+                # The connection tooltip survives unrelated status text.
+                self.assertIn("iRacing connected", window.connection_icon.toolTip())
+                self.assertTrue(window.connection_status.isHidden())
+
+    def test_connection_icon_tracks_preflight_lifecycle_states(self):
+        window = self.window
+        icon = window.connection_icon
+
+        self.assertEqual("not_connected", window._connection_state)
+        self.assertEqual("○", icon.text())
+        self.assertIn("not connected", icon.accessibleName().casefold())
+
+        worker = _FakePreflightWorker()
+        with patch.object(main_window_module, "PreflightWorker", return_value=worker):
+            window._start_preflight()
+        self.assertEqual("checking", window._connection_state)
+        self.assertEqual("◌", icon.text())
+        self.assertIn("checking", icon.accessibleName().casefold())
+
+        window._preflight_checked({"connected": True})
+        self.assertEqual("connected", window._connection_state)
+        self.assertEqual("●", icon.text())
+        self.assertIn("connected", icon.accessibleName().casefold())
+        window._finish_activity("preflight")
+
+        with patch.object(main_window_module.QMessageBox, "warning"):
+            window._preflight_error("SDK unavailable")
+        self.assertEqual("unavailable", window._connection_state)
+        self.assertEqual("✕", icon.text())
+        self.assertIn("unavailable", icon.accessibleName().casefold())
+
+        retry_worker = _FakePreflightWorker()
+        with patch.object(main_window_module, "PreflightWorker", return_value=retry_worker):
+            window._start_preflight()
+        self.assertEqual("checking", window._connection_state)
+        self.assertEqual("◌", icon.text())
+        self.assertIn("checking", icon.accessibleName().casefold())
 
     def test_advanced_strips_have_compact_default_visibility(self):
         window = self.window
@@ -2016,15 +2118,12 @@ class EventTableTests(unittest.TestCase):
         # A single full-width host holds the block beneath the review table.
         strip = window.findChild(QWidget, "statusStrip")
         self.assertIsNotNone(strip)
-        root_layout = window.centralWidget().layout()
+        root_layout, root_widgets = self._root_layout_and_widgets(window)
         self.assertIsInstance(root_layout, QVBoxLayout)
         strip_layout = strip.layout()
         self.assertIsInstance(strip_layout, QVBoxLayout)
         self.assertEqual(0, strip_layout.contentsMargins().left())
         self.assertEqual(0, strip_layout.contentsMargins().right())
-        root_widgets = [
-            root_layout.itemAt(index).widget() for index in range(root_layout.count())
-        ]
         self.assertLess(root_widgets.index(window.table), root_widgets.index(strip))
 
         # Stable names and visible headings make the block's width observable.
@@ -2132,10 +2231,7 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Review filters — included Event types", filters.title())
         count = window.findChild(QLabel, "filterCount")
         self.assertIsNotNone(count)
-        root_layout = window.centralWidget().layout()
-        root_widgets = [
-            root_layout.itemAt(index).widget() for index in range(root_layout.count())
-        ]
+        _, root_widgets = self._root_layout_and_widgets(window)
         strip = window.findChild(QWidget, "statusStrip")
         for before, after in (
             (grid_host, note),

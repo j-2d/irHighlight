@@ -110,6 +110,15 @@ class DomainDocumentationTests(unittest.TestCase):
         self.assertIn("view state", folded)
         self.assertIn("recording run", folded)
 
+    def test_readme_advanced_strip_claim_is_limited_to_two_sections(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertNotIn("each section ends in an inline advanced options strip", folded)
+        self.assertIn(
+            "only candidate thresholds and overlay end in an inline advanced options strip",
+            folded,
+        )
+
     def test_readme_workflow_describes_retroactive_review_filters(self):
         workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
         folded = workflow.casefold()

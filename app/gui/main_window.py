@@ -110,7 +110,8 @@ class StatusLabel(QLabel):
     """A QLabel that publishes its authoritative text for observers.
 
     PySide6's QLabel has no textChanged signal, so the hidden status label emits
-    one to keep the title-row connection icon in step with every handler.
+    one. The title-row icon does not listen to it: it follows the explicit
+    connection state set by the preflight lifecycle handlers.
     """
 
     textChanged = Signal(str)
@@ -156,6 +157,9 @@ class MainWindow(QMainWindow):
         self._events_by_id: dict[str, Incident] = {}
         self._row_by_event_id: dict[str, int] = {}
         self._activity: str | None = None
+        # Authoritative connection state for the title-row icon. Free-form
+        # status text never drives the glyph, colour or accessible name.
+        self._connection_state = "not_connected"
         self._record_failed = False
         self._official_scan_failed = False
         self._hint_scan_failed = False
@@ -239,8 +243,7 @@ class MainWindow(QMainWindow):
         self.connection_status = StatusLabel("Check iRacing before discovery or recording.")
         self.connection_status.setObjectName("connectionStatus")
         self.connection_status.setHidden(True)
-        self.connection_status.textChanged.connect(self._refresh_connection_icon)
-        self._refresh_connection_icon(self.connection_status.text())
+        self._refresh_connection_icon()
         controls_layout.addWidget(self.connection_status)
 
         action_host = QWidget()
@@ -546,12 +549,14 @@ class MainWindow(QMainWindow):
         filters_box = QGroupBox("Review filters — included Event types")
         filters_box.setObjectName("reviewFilters")
         filters_layout = QVBoxLayout(filters_box)
-        count_row = QHBoxLayout()
+        heading_row = QHBoxLayout()
+        heading_row.setObjectName("filterHeadingRow")
         self.filter_count = QLabel("0 of 0 Events included")
         self.filter_count.setObjectName("filterCount")
-        count_row.addWidget(self.filter_count)
-        count_row.addStretch()
-        filters_layout.addLayout(count_row)
+        self.filter_count.setStyleSheet("font-weight: bold;")
+        heading_row.addWidget(self.filter_count)
+        heading_row.addStretch()
+        filters_layout.addLayout(heading_row)
 
         checkbox_row = QHBoxLayout()
         self.chk_race_start = QCheckBox("Race start")
@@ -823,44 +828,62 @@ class MainWindow(QMainWindow):
                 lambda _checked, filter_key=key: self._apply_review_filter(filter_key)
             )
 
-    def _refresh_connection_icon(self, text: str) -> None:
-        """Mirror the authoritative status text in the title-row icon."""
+    # Glyph, colour and accessible label for each authoritative state. Status
+    # text is deliberately absent: it may only refine the tooltip.
+    _CONNECTION_ICON = {
+        "not_connected": ("○", "#9aa4b2", "not connected"),
+        "checking": ("◌", "#e9bd62", "checking"),
+        "connected": ("●", "#7fd6a0", "connected"),
+        "unavailable": ("✕", "#e06c75", "unavailable"),
+    }
 
-        status = str(text).strip()
-        lowered = status.casefold()
-        if any(word in lowered for word in ("unavailable", "failed", "could not")):
-            state, glyph, color = "unavailable", "✕", "#e06c75"
-        elif any(word in lowered for word in (
-            "checking", "finding", "scanning", "detecting", "seeking", "recording native",
-        )):
-            state, glyph, color = "checking", "◌", "#e9bd62"
-        elif any(word in lowered for word in (
-            "connected", "ready", "complete", "loaded", "stopped safely",
-        )):
-            state, glyph, color = "connected", "●", "#7fd6a0"
-        else:
-            state, glyph, color = "not connected", "○", "#9aa4b2"
+    def _set_connection_state(self, state: str) -> None:
+        """Set the authoritative connection state and refresh the title icon."""
+
+        self._connection_state = state
+        self._refresh_connection_icon()
+
+    def _refresh_connection_icon(self) -> None:
+        """Render the explicit connection state in the title-row icon."""
+
+        glyph, color, label = self._CONNECTION_ICON.get(
+            self._connection_state, self._CONNECTION_ICON["not_connected"]
+        )
+        status = str(self.connection_status.text() or "").strip()
         if status == "Check iRacing before discovery or recording.":
-            tooltip = "Not connected — check iRacing before discovery or recording."
+            detail = "check iRacing before discovery or recording."
         else:
-            tooltip = status or "Connection status unavailable."
+            detail = status
+        tooltip = (
+            f"{label.capitalize()} — {detail}"
+            if detail else f"{label.capitalize()} — connection status unavailable."
+        )
         self.connection_icon.setText(glyph)
         self.connection_icon.setToolTip(tooltip)
-        self.connection_icon.setAccessibleName(
-            f"iRacing connection status: {state} — {status}"
-        )
+        self.connection_icon.setAccessibleName(f"iRacing connection status: {label}")
         self.connection_icon.setStyleSheet(
             f"QLabel#connectionIcon {{ color: {color}; }}"
         )
 
+    @staticmethod
+    def _set_advanced_strip(
+        toggle: QToolButton, panel: QWidget, expanded: bool
+    ) -> None:
+        """Apply one Advanced strip's expanded state to toggle and panel."""
+
+        toggle.setText("Hide ▾" if expanded else "Show ▸")
+        panel.setVisible(expanded)
+
     def _on_candidate_advanced_toggled(self, expanded: bool) -> None:
-        self.candidate_advanced_toggle.setText("Hide ▾" if expanded else "Show ▸")
-        self.candidate_advanced_panel.setVisible(expanded)
+        self._set_advanced_strip(
+            self.candidate_advanced_toggle, self.candidate_advanced_panel, expanded
+        )
         self._save_advanced_view_state()
 
     def _on_overlay_advanced_toggled(self, expanded: bool) -> None:
-        self.overlay_advanced_toggle.setText("Hide ▾" if expanded else "Show ▸")
-        self.overlay_advanced_panel.setVisible(expanded)
+        self._set_advanced_strip(
+            self.overlay_advanced_toggle, self.overlay_advanced_panel, expanded
+        )
         self._save_advanced_view_state()
 
     def _apply_settings(self, settings: AppSettings) -> None:
@@ -1064,6 +1087,7 @@ class MainWindow(QMainWindow):
         self._begin_activity("preflight")
         self._iracing_ready = False
         self.connection_status.setText("Checking iRacing…")
+        self._set_connection_state("checking")
         self._update_controls()
         self.preflight_worker = PreflightWorker(self.video_dir.text().strip())
         self.preflight_worker.status.connect(self._log)
@@ -1404,6 +1428,9 @@ class MainWindow(QMainWindow):
             self.connection_status.setText("iRacing connected • replay loaded")
         else:
             self.connection_status.setText("iRacing connected • load a replay")
+        self._set_connection_state(
+            "connected" if self._iracing_ready else "unavailable"
+        )
         track = str(details.get("track_name") or "").strip()
         self.detected_track.setText(f"Detected: {track}" if track else "Detected: —")
         video = details.get("video_dir")
@@ -1424,6 +1451,7 @@ class MainWindow(QMainWindow):
         self._iracing_ready = False
         self._current_replay_session_num = None
         self.connection_status.setText("iRacing unavailable — click Check iRacing before discovery or recording")
+        self._set_connection_state("unavailable")
         self._update_controls()
         self._show_error(message)
 
