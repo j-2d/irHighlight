@@ -752,15 +752,155 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(1, warning_again.call_count)
 
     def test_session_quick_buttons_stay_disabled_without_sessions(self):
-        self.assertFalse(self.window.sessions_all_race_btn.isEnabled())
+        self.assertFalse(self.window.sessions_current_btn.isEnabled())
         self.assertFalse(self.window.sessions_all_btn.isEnabled())
 
         self.window._begin_activity("official")
         try:
-            self.assertFalse(self.window.sessions_all_race_btn.isEnabled())
+            self.assertFalse(self.window.sessions_current_btn.isEnabled())
             self.assertFalse(self.window.sessions_all_btn.isEnabled())
         finally:
             self.window._finish_activity("official")
+
+    def test_discovery_gated_until_check_iracing_succeeds(self):
+        # Fresh window starts unavailable for discovery/recording.
+        self.assertFalse(self.window._iracing_ready)
+        self.assertFalse(self.window.scan_btn.isEnabled())
+        self.assertFalse(self.window.hints_btn.isEnabled())
+        self.assertFalse(self.window.race_start_scan_btn.isEnabled())
+        self.assertFalse(self.window.record_btn.isEnabled())
+        self.assertIn("Check iRacing", self.window.connection_status.text())
+
+        with patch.object(main_window_module.QMessageBox, "warning") as warning:
+            self.window._start_official_scan()
+        warning.assert_called_once()
+        self.assertIn("Check iRacing", warning.call_args.args[2])
+
+        # Successful preflight enables discovery; recording still needs events.
+        self.window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [{"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}],
+        })
+        self.assertTrue(self.window.scan_btn.isEnabled())
+        self.assertTrue(self.window.hints_btn.isEnabled())
+        self.assertTrue(self.window.race_start_scan_btn.isEnabled())
+        self.assertFalse(self.window.record_btn.isEnabled())
+
+        self.window._add_event(self._marker(session_num=2))
+        self.window._update_controls()
+        self.assertTrue(self.window.record_btn.isEnabled())
+
+    def test_discovery_is_additive_and_scoped_to_current_replay_session(self):
+        self.window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 1, "session_type": "Practice", "session_name": "Practice", "label": "Practice (S1)"},
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"},
+            ],
+        })
+        # Default scope is current Replay Session.
+        self.assertEqual({2}, self.window._selected_scan_session_nums())
+
+        first = self._marker(frame=100, session_num=2, time=1.0)
+        second = self._marker(frame=200, session_num=2, time=2.0)
+        other_session = self._marker(frame=150, session_num=1, time=1.5)
+
+        scanners = []
+
+        class _Signal:
+            def __init__(self):
+                self._slots = []
+
+            def connect(self, slot):
+                self._slots.append(slot)
+
+            def emit(self, *args):
+                for slot in list(self._slots):
+                    slot(*args)
+
+        class FakeScanner:
+            def __init__(self, *args, **kwargs):
+                self.selected_session_nums = kwargs.get("selected_session_nums")
+                self.status = _Signal()
+                self.incident_found = _Signal()
+                self.progress = _Signal()
+                self.error = _Signal()
+                self.scan_complete = _Signal()
+                self.started = False
+                scanners.append(self)
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                return None
+
+            def isRunning(self):
+                return False
+
+        with patch.object(main_window_module, "OfficialIncidentScanner", FakeScanner), \
+                patch.object(main_window_module, "_fetch_driver_names", return_value={}):
+            self.window._start_official_scan()
+            scanners[0].incident_found.emit(first)
+            self.window._official_scan_complete(([first], False))
+            self.assertEqual(1, self.window.table.rowCount())
+
+            self.window._start_official_scan()
+            scanners[1].incident_found.emit(second)
+            self.window._official_scan_complete(([second], False))
+
+        # Additive: both Events remain.
+        self.assertEqual(2, self.window.table.rowCount())
+        self.assertEqual({100, 200}, {e.frame for e in self.window.incidents})
+
+        # Current Replay Session scope: other-session Event is retained but not shown.
+        self.window._add_event(other_session)
+        self.assertEqual(3, len(self.window.incidents))
+        self.assertEqual(2, self.window.table.rowCount())
+        self.assertTrue(all(e.session_num == 2 for e in self.window._visible_events()))
+
+    def test_manual_race_start_marks_override_heuristic_detection(self):
+        self.window._iracing_ready = True
+        self.window.race_start_enabled.setChecked(True)
+        self.window.race_start_auto_detect.setChecked(True)
+        self.window._manual_race_start = main_window_module.ManualRaceStart(frame=1234, session_num=2, session_time=12.34)
+        self.window._manual_race_corner = main_window_module.ManualRaceCorner(frame=1300)
+
+        captured = {}
+
+        class _Signal:
+            def connect(self, *args, **kwargs):
+                return None
+
+        class FakeRaceScanner:
+            def __init__(self, *args, **kwargs):
+                captured.update(kwargs)
+                self.status = _Signal()
+                self.progress = _Signal()
+                self.incident_found = _Signal()
+                self.error = _Signal()
+                self.scan_complete = _Signal()
+                self.finished_scan = _Signal()
+
+            def start(self):
+                return None
+
+            def stop(self):
+                return None
+
+            def isRunning(self):
+                return False
+
+        with patch.object(main_window_module, "RaceStartScanner", FakeRaceScanner):
+            self.window._start_race_start_scan()
+
+        self.assertEqual(1234, captured["manual_start"].frame)
+        self.assertEqual(1300, captured["manual_corner"].frame)
+        self.assertTrue(captured["auto_detect"])
 
 
 if __name__ == "__main__":
