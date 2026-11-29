@@ -100,7 +100,7 @@ def _fetch_driver_names(log=None) -> dict[int, str]:
     except Exception as exc:
         if log is not None:
             try:
-                log(f"Driver names unavailable for telemetry hints: {exc}")
+                log(f"Driver names unavailable for candidate scan: {exc}")
             except Exception:
                 pass
         return {}
@@ -157,7 +157,7 @@ class MainWindow(QMainWindow):
         title = QLabel("irHighlights")
         title.setObjectName("title")
         subtitle = QLabel(
-            "Official replay incident markers • optional telemetry hints • native iRacing video capture"
+            "Replay markers • optional candidates • native iRacing video capture"
         )
         subtitle.setObjectName("subtitle")
         layout.addWidget(title)
@@ -172,7 +172,7 @@ class MainWindow(QMainWindow):
         replay_note.setWordWrap(True)
         self.preflight_btn = QPushButton("Check iRacing")
         self.preflight_btn.clicked.connect(self._start_preflight)
-        self.scan_btn = QPushButton("Find official incidents")
+        self.scan_btn = QPushButton("Find replay markers")
         self.scan_btn.clicked.connect(self._start_official_scan)
         replay_grid.addWidget(replay_note, 0, 0, 1, 4)
         replay_grid.addWidget(self.preflight_btn, 1, 0)
@@ -182,7 +182,7 @@ class MainWindow(QMainWindow):
         replay_grid.addWidget(self.connection_status, 1, 2, 1, 2)
         layout.addWidget(replay_box)
 
-        settings_box = QGroupBox("Highlight settings")
+        settings_box = QGroupBox("Recording settings")
         settings_grid = QGridLayout(settings_box)
         self.pre = QDoubleSpinBox()
         self.pre.setRange(0, 60)
@@ -324,7 +324,7 @@ class MainWindow(QMainWindow):
         self.overlay_fps.setRange(0, 240)
 
         self.broll_enabled.setToolTip(
-            "Records a separate replay pass in real time before the highlights; "
+            "Records a separate replay pass in real time before the selected Events; "
             "the pass adds the configured B-roll length (plus file flush time) to the run."
         )
         self.broll_camera_group.setToolTip("Camera group used for the B-roll pass (leader camera).")
@@ -340,7 +340,7 @@ class MainWindow(QMainWindow):
         for spinbox in (self.overlay_width, self.overlay_height, self.overlay_fps):
             spinbox.setToolTip("Fallback only when FFmpeg cannot read the native clip geometry.")
         overlay_grid.addWidget(self.overlay_enabled, 0, 0, 1, 3)
-        overlay_grid.addWidget(QLabel("Event name:"), 1, 0)
+        overlay_grid.addWidget(QLabel("Video title"), 1, 0)
         overlay_grid.addWidget(self.event_name, 1, 1)
         overlay_grid.addWidget(self.detected_track, 1, 2)
         overlay_grid.addWidget(QLabel("Intro length:"), 2, 0)
@@ -410,7 +410,7 @@ class MainWindow(QMainWindow):
         sessions_layout.addWidget(self.sessions_container)
 
         sessions_note = QLabel(
-            "Applies to “Find official incidents” and “Find optional telemetry hints”."
+            "Applies to “Find replay markers” and “Find candidates”."
         )
         sessions_note.setWordWrap(True)
         sessions_note.setObjectName("detectedTrack")
@@ -421,11 +421,11 @@ class MainWindow(QMainWindow):
         filters_layout = QHBoxLayout(filters_box)
         self.chk_race_start = QCheckBox("Race start")
         self.chk_marker = QCheckBox("Replay markers")
-        self.chk_player_incident = QCheckBox("Player count changes")
-        self.chk_spin = QCheckBox("Spins")
-        self.chk_crash = QCheckBox("Crash candidates")
-        self.chk_offtrack = QCheckBox("Off-tracks")
-        self.chk_nearmiss = QCheckBox("Near misses")
+        self.chk_player_incident = QCheckBox("Player incident count")
+        self.chk_spin = QCheckBox("Spin")
+        self.chk_crash = QCheckBox("Possible crash")
+        self.chk_offtrack = QCheckBox("Off-track")
+        self.chk_nearmiss = QCheckBox("Near-miss candidate")
         self.filter_checkboxes = {
             "race_start": self.chk_race_start,
             "replay_marker": self.chk_marker,
@@ -441,7 +441,7 @@ class MainWindow(QMainWindow):
             )
             filters_layout.addWidget(checkbox)
         filters_layout.addStretch()
-        self.hints_btn = QPushButton("Find optional telemetry hints")
+        self.hints_btn = QPushButton("Find candidates")
         self.hints_btn.clicked.connect(self._start_hint_scan)
         filters_layout.addWidget(self.hints_btn)
         layout.addWidget(filters_box)
@@ -472,7 +472,7 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         self.jump_btn = QPushButton("Jump to selected event")
         self.jump_btn.clicked.connect(self._jump_to_selected)
-        self.record_btn = QPushButton("Record selected native highlights")
+        self.record_btn = QPushButton("Record selected native clips")
         self.record_btn.clicked.connect(self._start_recording)
         self.stop_btn = QPushButton("Stop safely")
         self.stop_btn.clicked.connect(self._stop_all)
@@ -1127,7 +1127,7 @@ class MainWindow(QMainWindow):
         self.connection_status.setText("Finding replay markers…")
         self.progress.setRange(0, 0)
         self._log(
-            "Finding official replay incident markers. iRacing must have this replay loaded and be out of the car."
+            "Scanning for replay markers. iRacing must have this replay loaded and be out of the car."
         )
         self.scanner = OfficialIncidentScanner(selected_session_nums=selected_sessions)
         self.scanner.status.connect(self._log)
@@ -1138,11 +1138,11 @@ class MainWindow(QMainWindow):
         self.scanner.start()
 
     def _official_progress(self, count: int, _limit: int) -> None:
-        self._log(f"Found {count} replay incident marker(s)…")
+        self._log(f"Found {count} replay marker(s)…")
 
     def _official_scan_error(self, message: str) -> None:
         self._official_scan_failed = True
-        self.connection_status.setText("Official scan failed")
+        self.connection_status.setText("Replay marker scan failed")
         self._show_error(message)
 
     def _official_scan_complete(self, result: object) -> None:
@@ -1161,12 +1161,12 @@ class MainWindow(QMainWindow):
         if cancelled and not failed:
             self.connection_status.setText("Scan cancelled")
             self._log(
-                f"Official scan cancelled. Kept {len(self.incidents)} event(s) found before stopping."
+                f"Replay marker scan cancelled. Kept {len(self.incidents)} event(s) found before stopping."
             )
         elif not failed:
             self.connection_status.setText("Replay markers ready")
             self._log(
-                f"Official scan complete. Found {len(self.incidents)} event(s); "
+                f"Replay marker scan complete. Found {len(self.incidents)} event(s); "
                 "review selections before recording."
             )
         self._finish_activity("official")
@@ -1183,9 +1183,9 @@ class MainWindow(QMainWindow):
         self._hint_scan_failed = False
         self._begin_activity("hints")
         self.progress.setRange(0, 0)
-        self.connection_status.setText("Scanning telemetry hints…")
+        self.connection_status.setText("Scanning for candidates…")
         self._log(
-            "Scanning the replay from the start for optional telemetry candidates. "
+            "Scanning the replay from the start for candidates. "
             "This can take approximately the replay duration."
         )
         self.hint_scanner = TelemetryHintScanner(
@@ -1213,7 +1213,7 @@ class MainWindow(QMainWindow):
 
     def _hint_scan_error(self, message: str) -> None:
         self._hint_scan_failed = True
-        self.connection_status.setText("Hint scan failed")
+        self.connection_status.setText("Candidate scan failed")
         self._show_error(message)
 
     def _hint_scan_finished(self) -> None:
@@ -1222,7 +1222,7 @@ class MainWindow(QMainWindow):
         if not self._hint_scan_failed:
             self.connection_status.setText("Event review ready")
             self._log(
-                "Telemetry hint scan complete. Candidates are not confirmed incidents; "
+                "Candidate scan complete. Candidates may be false positives; "
                 "review them before recording."
             )
         self._finish_activity("hints")
@@ -1548,7 +1548,7 @@ class MainWindow(QMainWindow):
         self._begin_activity("record")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.connection_status.setText("Recording native highlights…")
+        self.connection_status.setText("Recording native clips…")
         self._log(
             "Native recording started. Keep the simulator running, out of the car, and avoid changing replay controls."
         )
@@ -1629,7 +1629,7 @@ class MainWindow(QMainWindow):
         self._open_path(path)
         target = Path(path)
         if target.is_file():
-            message = f"Highlight video saved to:\n{path}"
+            message = f"Video saved to:\n{path}"
         else:
             message = f"Completed clips were preserved in:\n{path}"
         QMessageBox.information(self, "Recording cancelled", message)

@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.core.models import Incident
 from app.core.settings import AppSettings
@@ -89,6 +89,21 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Pending", self.window.table.item(0, 7).text())
         self.assertEqual(event.event_id, self.window.table.item(0, 1).data(Qt.ItemDataRole.UserRole))
         self.assertEqual(8, self.window.table.columnCount())
+
+    def test_user_facing_labels_use_canonical_domain_language(self):
+        self.assertEqual("Find replay markers", self.window.scan_btn.text())
+        self.assertEqual("Find candidates", self.window.hints_btn.text())
+        self.assertEqual("Record selected native clips", self.window.record_btn.text())
+
+        label_texts = [label.text() for label in self.window.findChildren(QLabel)]
+        title_labels = [text for text in label_texts if "Video title" in text or "Event name" in text]
+        self.assertEqual(["Video title"], title_labels)
+
+        self.assertEqual("Spin", self.window.chk_spin.text())
+        self.assertEqual("Off-track", self.window.chk_offtrack.text())
+        self.assertEqual("Possible crash", self.window.chk_crash.text())
+        self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
+        self.assertEqual("Player incident count", self.window.chk_player_incident.text())
 
     def test_drivers_cell_seeds_names_and_is_the_only_editable_cell(self):
         event = self._marker(driver_names=["Alice", "Bob"], driver_name="Alice", car_idx_b=4)
