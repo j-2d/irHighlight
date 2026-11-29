@@ -164,13 +164,81 @@ class StuckThenRecoverGateway(FakeGateway):
             self.frame = later[0]
 
 
+class DelayedNudgeGateway(StuckThenRecoverGateway):
+    """The nudge seek lands one poll late, as iRacing's broadcast can."""
+
+    def __init__(self):
+        super().__init__()
+        self._pending_frame = None
+        self._stale_polls = 0
+
+    def seek_relative_frame(self, frames):
+        self.nudges += 1
+        self._pending_frame = self.frame + int(frames)
+        self._stale_polls = 1
+
+    def replay_state(self):
+        if self._pending_frame is not None:
+            if self._stale_polls > 0:
+                self._stale_polls -= 1
+                return super().replay_state()
+            self.frame = self._pending_frame
+            self._pending_frame = None
+        return super().replay_state()
+
+
+class SettlingStartGateway(FakeGateway):
+    """The start seek settles asynchronously, briefly reporting frame 2."""
+
+    def __init__(self):
+        super().__init__(incident_frames=[2, 600])
+        self._settle_polls = 0
+        self.search_positions = []
+
+    def seek_absolute_frame(self, frame):
+        super().seek_absolute_frame(frame)
+        if frame == 0:
+            self.frame = 2
+            self._settle_polls = 2
+
+    def replay_state(self):
+        if self._settle_polls > 0:
+            self._settle_polls -= 1
+            if self._settle_polls == 0:
+                self.frame = 0
+            return ReplayState(
+                frame=2,
+                frame_end=max(0, self.total_frames - 2),
+                session_time=2 / 60.0,
+                session_num=0,
+                is_playing=self.playing,
+                camera_car_idx=self.camera_car_idx,
+                tape_id=self.tape_id,
+            )
+        return super().replay_state()
+
+    def next_incident(self):
+        self.search_positions.append(self.frame)
+        super().next_incident()
+
+
+class UnpausableGateway(FakeGateway):
+    """iRacing ignores pause, so playback keeps advancing during a scan."""
+
+    def __init__(self):
+        super().__init__(incident_frames=[300, 900], playing=True)
+
+    def pause(self):
+        pass
+
+
 class HoppingGateway(FakeGateway):
-    """next_session lands directly on the first selected Session."""
+    """next_session lands on the first selected Session, before every marker."""
 
     def __init__(self):
         super().__init__(
-            incident_frames=[600, 1200, 1800],
-            session_by_frame={0: 0, 600: 0, 1200: 1, 1800: 2},
+            incident_frames=[600, 900, 1200],
+            session_by_frame={0: 0, 300: 1, 600: 0, 900: 1, 1200: 2},
             session_types={0: "Practice", 1: "Race", 2: "Race"},
             session_options=[
                 {"num": 0, "session_type": "Practice", "label": "Practice (S0)"},
@@ -181,7 +249,7 @@ class HoppingGateway(FakeGateway):
 
     def next_session(self):
         self.hops += 1
-        self.frame = 1200
+        self.frame = 300
 
 
 class StoppingGateway(FakeGateway):
@@ -249,6 +317,10 @@ class ReplayMarkerSeamTests(unittest.TestCase):
                 (event.frame, gateway.searches)
             )
         )
+        signals.markers_at_completion = []
+        scanner.completed.connect(
+            lambda _result: signals.markers_at_completion.append(len(signals.markers))
+        )
 
         with seam(gateway):
             scanner.run()
@@ -259,8 +331,9 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             [event.frame for event in signals.markers],
         )
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
-        # The first accepted marker crossed the seam before the scan ended.
+        # Accepted markers cross the seam before the single completion record.
         self.assertLess(signals.emitted_at_search[0][1], gateway.searches)
+        self.assertEqual([8], signals.markers_at_completion)
         self.assertTrue(gateway.closed)
 
     def test_fallback_steps_are_retracted_before_crossing_the_seam(self):
@@ -288,6 +361,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             scanner.run()
 
         self.assertEqual([11413], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_FALLBACK_STOP, signals.completed[0].stop_reason)
 
     def test_four_five_second_gaps_are_kept_when_a_later_marker_follows(self):
@@ -302,6 +376,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             [600, 900, 1200, 1500, 1800, 5000],
             [event.frame for event in signals.markers],
         )
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
 
     def test_nudge_recovery_stays_inside_the_implementation(self):
@@ -314,9 +389,95 @@ class ReplayMarkerSeamTests(unittest.TestCase):
 
         self.assertGreaterEqual(gateway.nudges, 1)
         self.assertEqual([300, 900], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
         self.assertEqual([], [name for name in ("status", "progress", "error")
                               if hasattr(scanner, name)])
+
+    def test_nudge_that_lands_after_a_stale_poll_still_finds_later_markers(self):
+        gateway = DelayedNudgeGateway()
+        scanner = ReplayMarkerScan()
+        signals = connect_signals(scanner)
+
+        with seam(gateway):
+            scanner.run()
+
+        self.assertGreaterEqual(gateway.nudges, 1)
+        self.assertEqual([300, 900], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
+        self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
+
+    def test_settling_start_seek_keeps_an_early_marker(self):
+        gateway = SettlingStartGateway()
+        scanner = ReplayMarkerScan()
+        signals = connect_signals(scanner)
+
+        with seam(gateway):
+            scanner.run()
+
+        self.assertEqual([2, 600], [event.frame for event in signals.markers])
+        self.assertEqual(0, gateway.search_positions[0])
+        self.assertEqual(1, len(signals.completed))
+        self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
+
+    def test_stalled_search_at_replay_start_is_retried(self):
+        class StartStallGateway(FakeGateway):
+            def __init__(self):
+                super().__init__(incident_frames=[2400, 3000])
+                self._stall_searches = 2
+
+            def next_incident(self):
+                if self.frame == 0 and self._stall_searches > 0:
+                    self._stall_searches -= 1
+                    self.searches += 1
+                    return
+                super().next_incident()
+
+        gateway = StartStallGateway()
+        scanner = ReplayMarkerScan()
+        signals = connect_signals(scanner)
+
+        with seam(gateway):
+            scanner.run()
+
+        self.assertEqual([2400, 3000], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
+        self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
+
+    def test_replay_that_ignores_pause_completes_with_an_error(self):
+        scanner = ReplayMarkerScan()
+        signals = connect_signals(scanner)
+
+        with seam(UnpausableGateway()):
+            scanner.run()
+
+        self.assertEqual([], signals.markers)
+        self.assertEqual(1, len(signals.completed))
+        self.assertEqual(STOP_ERROR, signals.completed[0].stop_reason)
+        self.assertIn("still playing", signals.completed[0].error.lower())
+
+    def test_driver_names_are_retried_and_assigned_from_the_camera_car(self):
+        class LateNamesGateway(FakeGateway):
+            def __init__(self):
+                super().__init__(incident_frames=[600], camera_car_idx=3)
+                self.name_calls = 0
+
+            def driver_names(self):
+                self.name_calls += 1
+                return {} if self.name_calls == 1 else {3: "Alice"}
+
+        gateway = LateNamesGateway()
+        scanner = ReplayMarkerScan()
+        signals = connect_signals(scanner)
+
+        with seam(gateway):
+            scanner.run()
+
+        self.assertGreaterEqual(gateway.name_calls, 2)
+        self.assertEqual([3], [event.car_idx for event in signals.markers])
+        self.assertEqual(["Alice"], [event.driver_name for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
+        self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
 
     def test_session_hopping_and_filtering_stay_inside_the_implementation(self):
         gateway = HoppingGateway()
@@ -327,8 +488,11 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             scanner.run()
 
         self.assertGreaterEqual(gateway.hops, 1)
-        self.assertEqual([1800], [event.frame for event in signals.markers])
-        self.assertEqual([2], [event.session_num for event in signals.markers])
+        # The unselected S0 marker ahead of the scan start must not cross the
+        # seam; both selected Sessions produce markers.
+        self.assertEqual([900, 1200], [event.frame for event in signals.markers])
+        self.assertEqual([1, 2], [event.session_num for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual((1, 2), signals.completed[0].sessions_considered)
         self.assertEqual(STOP_END_OF_TAPE, signals.completed[0].stop_reason)
 
@@ -345,6 +509,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
             scanner.run()
 
         self.assertEqual([900], [event.frame for event in signals.markers])
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual((2,), signals.completed[0].sessions_considered)
 
     def test_replay_tape_restore_stays_inside_the_implementation(self):
@@ -407,6 +572,7 @@ class ReplayMarkerSeamTests(unittest.TestCase):
         signals = connect_signals(scanner)
         with seam(FallbackGateway()):
             scanner.run()
+        self.assertEqual(1, len(signals.completed))
         self.assertEqual(STOP_FALLBACK_STOP, signals.completed[0].stop_reason)
 
     def test_stop_reason_limit_reached(self):
