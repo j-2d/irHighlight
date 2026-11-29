@@ -8,7 +8,7 @@
 
 ## Demo
 
-<!-- Replace the image path below with your own screenshot or GIF. -->
+**Required.** Replace the placeholder below with a real screenshot or GIF attached to this PR. Never leave `./demo.png` in the body and never remove this section. UI changes show the visible change; other changes show the resulting output or artifact (for example the review table, Run manifest, or command output) instead of skipping the section.
 
 ![Screenshot](./demo.png)
 

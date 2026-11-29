@@ -37,7 +37,7 @@ Each Event shows the replay frame, time, driver, Event kind, Provenance, Severit
 
 ![Event review table](docs/media/event-review.png)
 
-Pull requests use the same kind of visual proof: see `.github/pull_request_template.md` for the **Demo** section and `gh pr create --attach` for adding a screenshot.
+Every pull request must include a screenshot or GIF in the **Demo** section of `.github/pull_request_template.md`: UI changes show the visible change, and other changes show the resulting output or artifact. Attach it with `gh pr create --attach` or `gh pr edit <number> --attach`; do not leave the placeholder image in the PR body.
 
 ## Important limitations
 
