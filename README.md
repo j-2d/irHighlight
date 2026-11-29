@@ -6,7 +6,7 @@ Windows desktop app for finding Events worth keeping in an iRacing replay tape a
 
 - Finds the Replay markers iRacing stored in the replay tape using supported broadcast commands.
 - Stops when iRacing's incident search starts advancing five seconds at a time, which is what the search does once no Replay marker remains; those playback steps are not Replay markers.
-- Optionally scans replay telemetry for clearly labelled **Candidates**: Spin, Off-track, Possible crash, Near-miss candidate and Player incident count.
+- Optionally scans replay telemetry for clearly labelled **Candidates**: Spin, Off-track, Possible crash, Near-miss candidate and Player incident count. Each Candidate kind has its own Candidate threshold that decides whether telemetry produces a Candidate.
 - Can add a synthetic **Race start** Event. It can use a manual race-start mark or an auto-detect heuristic, then hold a selected far/wide view until a manual or heuristic **First-corner handoff** and switch to **Incident auto-shot**.
 - Lets you review, include/exclude, seek to, and configure each Event in a PySide6 GUI, and edit the driver names burned into each Native clip.
 - Seeks by replay frame, applies Camera plans (including the Race start handoff and iRacing's Incident auto-shot camera), and starts/stops native capture through SDK broadcast commands.
@@ -19,7 +19,7 @@ The domain terms come from [GLOSSARY.md](GLOSSARY.md); the decisions behind them
 
 - **Event**: A row in the review table, the only selection mechanism for a Recording run. An Event is a Replay marker, a Candidate, or a Race start.
 - **Replay marker**: an incident marker iRacing stored in the replay tape. "Official" means only that the marker is present in the tape, not that a steward classified it.
-- **Candidate**: a telemetry-derived Event offered for review because it matches a heuristic. Its kind says why it was created — Spin, Off-track, Possible crash (an acceleration spike), Near-miss candidate (a small longitudinal gap), or Player incident count — and it may be a false positive.
+- **Candidate**: a telemetry-derived Event offered for review because it matches a heuristic. Its kind says why it was created — Spin, Off-track, Possible crash (an acceleration spike), Near-miss candidate (a small longitudinal gap), or Player incident count — and it may be a false positive. A **Candidate threshold** is the per-kind limit that decides whether telemetry produces a Candidate; each affects only its own kind. Spin, Off-track, Possible crash and Player incident count use minimum limits, while Near-miss candidate uses a maximum longitudinal gap.
 - **Race start**: a synthetic Event that marks the race start for a wide opening clip. It is not an incident.
 - **Native clip**: an untouched video file that iRacing's recorder produced for a selected Event.
 - **Combined video**: one video assembled from Native clips.
@@ -43,7 +43,7 @@ Every pull request must include a screenshot or GIF in the **Demo** section of `
 
 - `.rpy` is a proprietary replay format. iRacing's recorder is the only video source: the app **does not decode the replay file or synthesize footage**. iRacing must load the replay before the app can find or record Events.
 - "Official" means only that a Replay marker is present in the replay tape, not that a steward classified it. The SDK does not expose a complete typed steward log for every car, so the app does not invent a contact/off-track classification for those markers.
-- Candidates are not iRacing Incidents. They are optional review Events and may include false positives.
+- Candidates are not iRacing Incidents. They are optional review Events and may include false positives; the per-kind Candidate thresholds are heuristics, not classifications.
 - Race start detection and first-corner heuristics are best-effort. Use **Mark race start** / **Mark first corner** when auto-detection picks the wrong point; manual marks override heuristics.
 - Replay/camera broadcasts only work while you are out of the car. Camera switching during native capture depends on iRacing broadcast behavior; if the First-corner handoff fails, the Native clip is preserved and the failure is recorded in the Run manifest.
 - The incident search moves forward through the tape, so a marker located exactly at frame 0 cannot be reported.
@@ -93,9 +93,9 @@ The **Build Windows exe** GitHub Actions workflow has two jobs. `Run tests` runs
 2. Open the app and click **Check iRacing** to confirm the live SDK connection and replay state.
 3. Click **Find replay markers** to collect iRacing's Replay markers.
 4. Optionally click **Add race start event**. Use **Mark race start** / **Mark first corner** for manual overrides, or leave auto-detect enabled for a heuristic Race start / First-corner pass.
-5. Review the Event table. Click **Find candidates** to discover Candidates; source toggles set the **Include** default for Events discovered afterwards and leave existing per-row decisions alone. Scan scope still defaults to the current Session at discovery time.
-6. Adjust Pre-roll, Post-roll, output folder, Native video folder, and camera settings. For a Race start, set the far camera group/index. Changes are saved immediately; there is no separate save action. Settings controls are locked while a Recording run is active.
-7. In **Overlay**, set the **Video title** (the detected track name is used when blank), Intro length, B-roll camera/length, leaderboard rows, and font family/folder. Edit the **Drivers** cell of any Event to add comma-separated names for its lower-third.
+5. Review the Event table. Candidate scanning is opt-in: **Find replay markers** never produces Candidates, while the optional **Find candidates** scan is the only one that adds telemetry-derived Candidates. Source toggles set the **Include** default for Events discovered afterwards and leave existing per-row decisions alone. Scan scope still defaults to the current Session at discovery time. Candidates may still be false positives and remain for review.
+6. Adjust Pre-roll, Post-roll, output folder, Native video folder, camera settings, and the **Candidate thresholds** group. For a Race start, set the far camera group/index. Changes are saved immediately; there is no separate save action. Settings controls, including Candidate thresholds, are locked while a Recording run is active.
+7. In **Overlay**, set the **Video title** (the detected track name is used when blank), Intro length, B-roll camera/length, leaderboard rows, and font family/folder. In **Candidate thresholds**, set Player incident count (minimum increase, default 1), Off-track (minimum consecutive off-track samples, default 1), Spin (minimum yaw rate in rad/s, default 1.15), Possible crash (minimum acceleration spike in g, default 3.0), and Near-miss candidate (maximum lap-fraction gap, default 0.00035). Edit the **Drivers** cell of any Event to add comma-separated names for its lower-third.
 8. Set each Event's **Include** checkbox for the Events you want, then click **Record selected native clips**. Inclusion and driver-name edits stay attached to their Event by stable Event identity across rediscovery.
 
 The recorder controls replay position, playback, camera selection, and native capture through iRacing's SDK. Avoid changing replay controls while a Recording run is active. **Stop safely** pauses replay playback and ends native capture before the Recording run completes its output.
@@ -128,8 +128,8 @@ The B-roll Intro is recorded in real time with iRacing's own recorder, so its co
 
 ## Settings and safety
 
-Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory. Every change is persisted immediately as you make it, with no separate save action or button. The output folder is one of these saved settings, so it is not requested again on each Recording run. Settings files from earlier versions load with defaults for any newly introduced fields.
+Settings are saved under `%APPDATA%\irHighlights\settings.json`, not in the application install directory. Every change is persisted immediately as you make it, with no separate save action or button. The output folder and the **Candidate thresholds** group are among these saved settings, so the output folder is not requested again on each Recording run. Settings files from earlier versions load with defaults for any newly introduced fields, including the Candidate thresholds.
 
-While a Recording run is active, the settings controls are disabled and become available again when the run ends, so a run cannot be changed mid-flight.
+While a Recording run is active, the settings controls — including Candidate thresholds — are disabled and become available again when the run ends, so a run cannot be changed mid-flight.
 
 This tool sends only supported broadcast commands to iRacing through its supported broadcast interface. iRacing's recorder is the only video source: the app does not decode the replay file or synthesize footage, and it does not use keyboard automation for replay playback or video capture. Still, native capture can consume significant disk, CPU, and GPU resources; test a short replay first.

@@ -45,6 +45,7 @@ from app.core.sdk_client import (
 )
 from app.core.race_start import ManualRaceCorner, ManualRaceStart, RaceStartScanner
 from app.core.settings import (
+    DEFAULT_CANDIDATE_THRESHOLDS,
     AppSettings,
     SettingsStore,
     default_output_dir,
@@ -120,7 +121,8 @@ class MainWindow(QMainWindow):
         self.resize(1240, 860)
 
         self.settings_store = SettingsStore()
-        self.detector = IncidentDetector()
+        self._current_settings = self.settings_store.load()
+        self.detector = self._new_detector()
         self.incidents: list[Incident] = []
         self._events_by_id: dict[str, Incident] = {}
         self._row_by_event_id: dict[str, int] = {}
@@ -133,7 +135,6 @@ class MainWindow(QMainWindow):
         # Programmatic widget updates in _apply_settings must not be saved.
         self._loading_settings = False
         self._save_error_reported = False
-        self._current_settings = self.settings_store.load()
 
         self.preflight_worker: PreflightWorker | None = None
         self.scanner: OfficialIncidentScanner | None = None
@@ -148,6 +149,14 @@ class MainWindow(QMainWindow):
         self._apply_settings(self._current_settings)
         self._update_controls()
         QTimer.singleShot(0, self._start_preflight)
+
+    def _new_detector(self, driver_names: dict[int, str] | None = None) -> IncidentDetector:
+        """Build a Candidate detector from the current Candidate thresholds."""
+
+        return IncidentDetector(
+            driver_names=driver_names,
+            thresholds=self._current_settings.candidate_thresholds,
+        )
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -448,6 +457,52 @@ class MainWindow(QMainWindow):
         filters_layout.addWidget(self.hints_btn)
         layout.addWidget(filters_box)
 
+        thresholds_box = QGroupBox("Candidate thresholds")
+        thresholds_grid = QGridLayout(thresholds_box)
+        self.threshold_player_incident = QSpinBox()
+        self.threshold_player_incident.setRange(1, 50)
+        self.threshold_player_incident.setSuffix(" incidents")
+        self.threshold_player_incident.setToolTip(
+            "Minimum increase in the player's incident counter for a Player incident count Candidate."
+        )
+        self.threshold_offtrack = QSpinBox()
+        self.threshold_offtrack.setRange(1, 20)
+        self.threshold_offtrack.setSuffix(" samples")
+        self.threshold_offtrack.setToolTip(
+            "Consecutive off-track samples before an Off-track Candidate."
+        )
+        self.threshold_spin = QDoubleSpinBox()
+        self.threshold_spin.setRange(0.1, 10.0)
+        self.threshold_spin.setDecimals(2)
+        self.threshold_spin.setSingleStep(0.05)
+        self.threshold_spin.setSuffix(" rad/s")
+        self.threshold_spin.setToolTip("Minimum yaw rate for a Spin Candidate.")
+        self.threshold_crash = QDoubleSpinBox()
+        self.threshold_crash.setRange(0.5, 20.0)
+        self.threshold_crash.setDecimals(2)
+        self.threshold_crash.setSingleStep(0.1)
+        self.threshold_crash.setSuffix(" g")
+        self.threshold_crash.setToolTip("Minimum peak acceleration for a Possible crash Candidate.")
+        self.threshold_nearmiss = QDoubleSpinBox()
+        self.threshold_nearmiss.setRange(0.000001, 0.01)
+        self.threshold_nearmiss.setDecimals(6)
+        self.threshold_nearmiss.setSingleStep(0.000001)
+        self.threshold_nearmiss.setSuffix(" lap")
+        self.threshold_nearmiss.setToolTip(
+            "Maximum longitudinal lap-fraction gap for a Near-miss candidate."
+        )
+        thresholds_grid.addWidget(QLabel("Player incident count increase:"), 0, 0)
+        thresholds_grid.addWidget(self.threshold_player_incident, 0, 1)
+        thresholds_grid.addWidget(QLabel("Off-track samples:"), 0, 2)
+        thresholds_grid.addWidget(self.threshold_offtrack, 0, 3)
+        thresholds_grid.addWidget(QLabel("Spin yaw rate:"), 1, 0)
+        thresholds_grid.addWidget(self.threshold_spin, 1, 1)
+        thresholds_grid.addWidget(QLabel("Possible crash peak:"), 1, 2)
+        thresholds_grid.addWidget(self.threshold_crash, 1, 3)
+        thresholds_grid.addWidget(QLabel("Near-miss lap gap:"), 2, 0)
+        thresholds_grid.addWidget(self.threshold_nearmiss, 2, 1)
+        layout.addWidget(thresholds_box)
+
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
             ["Include", "Frame", "Replay time", "Drivers", "Type",
@@ -554,6 +609,11 @@ class MainWindow(QMainWindow):
             self.overlay_height,
             self.overlay_fps,
             *self.filter_checkboxes.values(),
+            self.threshold_player_incident,
+            self.threshold_offtrack,
+            self.threshold_spin,
+            self.threshold_crash,
+            self.threshold_nearmiss,
         ]
         for spinbox in (
             self.pre,
@@ -571,6 +631,11 @@ class MainWindow(QMainWindow):
             self.overlay_width,
             self.overlay_height,
             self.overlay_fps,
+            self.threshold_player_incident,
+            self.threshold_offtrack,
+            self.threshold_spin,
+            self.threshold_crash,
+            self.threshold_nearmiss,
         ):
             spinbox.valueChanged.connect(self._queue_save_settings)
         for line_edit in (
@@ -644,6 +709,22 @@ class MainWindow(QMainWindow):
             self.chk_crash.setChecked(filters.get("crash", True))
             self.chk_offtrack.setChecked(filters.get("offtrack", True))
             self.chk_nearmiss.setChecked(filters.get("near_miss", False))
+            thresholds = settings.candidate_thresholds
+            self.threshold_player_incident.setValue(
+                thresholds.get("player_incident", DEFAULT_CANDIDATE_THRESHOLDS["player_incident"])
+            )  # type: ignore[arg-type]
+            self.threshold_offtrack.setValue(
+                thresholds.get("offtrack", DEFAULT_CANDIDATE_THRESHOLDS["offtrack"])
+            )  # type: ignore[arg-type]
+            self.threshold_spin.setValue(
+                thresholds.get("spin", DEFAULT_CANDIDATE_THRESHOLDS["spin"])
+            )  # type: ignore[arg-type]
+            self.threshold_crash.setValue(
+                thresholds.get("crash", DEFAULT_CANDIDATE_THRESHOLDS["crash"])
+            )  # type: ignore[arg-type]
+            self.threshold_nearmiss.setValue(
+                thresholds.get("near_miss", DEFAULT_CANDIDATE_THRESHOLDS["near_miss"])
+            )  # type: ignore[arg-type]
             self._scan_sessions_mode = settings.scan_sessions_mode
             self._scan_session_nums = list(settings.scan_session_nums)
             self._rebuild_session_checkboxes()
@@ -691,6 +772,13 @@ class MainWindow(QMainWindow):
                 "crash": self.chk_crash.isChecked(),
                 "offtrack": self.chk_offtrack.isChecked(),
                 "near_miss": self.chk_nearmiss.isChecked(),
+            },
+            candidate_thresholds={
+                "player_incident": self.threshold_player_incident.value(),
+                "offtrack": self.threshold_offtrack.value(),
+                "spin": self.threshold_spin.value(),
+                "crash": self.threshold_crash.value(),
+                "near_miss": self.threshold_nearmiss.value(),
             },
             scan_sessions_mode=self._scan_sessions_mode,
             scan_session_nums=sorted(self._selected_scan_session_nums()),
@@ -1117,7 +1205,7 @@ class MainWindow(QMainWindow):
         self._show_error(message)
 
     def _clear_events(self) -> None:
-        self.detector = IncidentDetector()
+        self.detector = self._new_detector()
         self.incidents.clear()
         self._events_by_id.clear()
         self._row_by_event_id.clear()
@@ -1228,7 +1316,7 @@ class MainWindow(QMainWindow):
             return
         self._save_settings(announce=False)
         self._driver_names = _fetch_driver_names(self._log)
-        self.detector = IncidentDetector(driver_names=self._driver_names)
+        self.detector = self._new_detector(self._driver_names)
         self._hint_scan_failed = False
         self._begin_activity("hints")
         self.progress.setRange(0, 0)

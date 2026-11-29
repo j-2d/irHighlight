@@ -214,6 +214,88 @@ class IncidentDetectorTests(unittest.TestCase):
         )
         self.assertEqual([3, 0, 3, 3, 0], [event.car_idx for event in events])
 
+    def test_each_candidate_threshold_suppresses_only_its_own_kind(self):
+        all_kinds = {
+            "Player incident count", "Off-track", "Spin", "Possible crash",
+            "Near-miss candidate",
+        }
+        cases = [
+            ("Player incident count", {"player_incident": 3}),
+            ("Off-track", {"offtrack": 2}),
+            ("Spin", {"spin": 1.5}),
+            ("Possible crash", {"crash": 4.0}),
+            ("Near-miss candidate", {"near_miss": 0.00005}),
+        ]
+        for kind, thresholds in cases:
+            with self.subTest(kind=kind, thresholds=thresholds):
+                detector = IncidentDetector(thresholds=thresholds)
+                detector.feed(sample())
+                events = detector.feed(
+                    sample(
+                        replay_time=11.0,
+                        frame=660,
+                        player_incidents=2,
+                        yaw_rate=1.4,
+                        lat_accel=30.0,
+                        car_track_surfaces=[SURFACE_OFF_TRACK, SURFACE_ON_TRACK,
+                                            SURFACE_ON_TRACK, SURFACE_ON_TRACK],
+                        car_lap_dist_pct=[0.5, 0.5001, 0.6, 0.7],
+                    )
+                )
+
+                self.assertEqual(4, len(events))
+                self.assertEqual(all_kinds - {kind}, {event.kind for event in events})
+                self.assertTrue(
+                    all(event.provenance == PROVENANCE_CANDIDATE for event in events)
+                )
+
+    def test_offtrack_threshold_two_fires_on_second_consecutive_sample_only(self):
+        detector = IncidentDetector(thresholds={"offtrack": 2})
+        detector.feed(sample())
+        surfaces = [SURFACE_OFF_TRACK, SURFACE_ON_TRACK,
+                    SURFACE_ON_TRACK, SURFACE_ON_TRACK]
+
+        first = detector.feed(
+            sample(replay_time=11.0, frame=660, car_track_surfaces=surfaces)
+        )
+        self.assertEqual([], first)
+
+        second = detector.feed(
+            sample(replay_time=12.0, frame=720, car_track_surfaces=surfaces)
+        )
+        self.assertEqual(1, len(second))
+        event = second[0]
+        self.assertEqual("Off-track", event.kind)
+        self.assertEqual(0, event.car_idx)
+        self.assertEqual(720, event.frame)
+        self.assertEqual("Low", event.severity)
+
+        # Remaining off-track in the same episode does not emit another Candidate.
+        previous_count = len(detector.events)
+        third = detector.feed(
+            sample(replay_time=13.0, frame=780, car_track_surfaces=surfaces)
+        )
+        self.assertEqual(previous_count, len(third))
+        self.assertEqual([720], [event.frame for event in third
+                                 if event.kind == "Off-track"])
+
+    def test_lower_near_miss_threshold_suppresses_gap_accepted_by_default(self):
+        lap_pct = [0.5, 0.5001, 0.6, 0.7]  # 0.0001 lap longitudinal gap
+
+        default_detector = IncidentDetector()
+        default_detector.feed(sample())
+        accepted = default_detector.feed(
+            sample(replay_time=11.0, frame=660, car_lap_dist_pct=lap_pct)
+        )
+        self.assertEqual(["Near-miss candidate"], [event.kind for event in accepted])
+
+        strict_detector = IncidentDetector(thresholds={"near_miss": 0.00005})
+        strict_detector.feed(sample())
+        suppressed = strict_detector.feed(
+            sample(replay_time=11.0, frame=660, car_lap_dist_pct=lap_pct)
+        )
+        self.assertEqual([], suppressed)
+
     def test_rediscovery_on_same_tape_frame_and_kind_keeps_the_event_id(self):
         def discover(tape_id):
             detector = IncidentDetector()
