@@ -110,6 +110,15 @@ class DomainDocumentationTests(unittest.TestCase):
         self.assertIn("view state", folded)
         self.assertIn("recording run", folded)
 
+    def test_readme_workflow_describes_retroactive_review_filters(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertIn("review filters", folded)
+        self.assertIn("include", folded)
+        self.assertIn("dimmed", folded)
+        self.assertIn("does not change what discovery produces", folded)
+        self.assertNotIn("source toggle", self.readme_folded)
+
     def test_agent_docs_reference_the_glossary_and_the_adrs(self):
         agent_docs = _read("AGENTS.md") + _read("docs/agents/domain.md")
         self.assertIn("GLOSSARY.md", agent_docs)

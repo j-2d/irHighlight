@@ -55,6 +55,7 @@ from app.core.settings import (
 
 HINT_SCAN_PLAYBACK_SPEED = 16
 CAMERA_GROUP_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
+EXCLUDED_TEXT_HEX = "#6b7280"
 
 
 class CollapsibleSection(QWidget):
@@ -542,10 +543,17 @@ class MainWindow(QMainWindow):
         sessions_layout.addWidget(sessions_note)
         settings_grid.addWidget(sessions_box, 1, 0)
 
-        filters_box = QGroupBox(
-            "Event sources (inclusion defaults for newly discovered Events)"
-        )
-        filters_layout = QHBoxLayout(filters_box)
+        filters_box = QGroupBox("Review filters — included Event types")
+        filters_box.setObjectName("reviewFilters")
+        filters_layout = QVBoxLayout(filters_box)
+        count_row = QHBoxLayout()
+        self.filter_count = QLabel("0 of 0 Events included")
+        self.filter_count.setObjectName("filterCount")
+        count_row.addWidget(self.filter_count)
+        count_row.addStretch()
+        filters_layout.addLayout(count_row)
+
+        checkbox_row = QHBoxLayout()
         self.chk_race_start = QCheckBox("Race start")
         self.chk_marker = QCheckBox("Replay markers")
         self.chk_player_incident = QCheckBox("Player incident count")
@@ -563,8 +571,16 @@ class MainWindow(QMainWindow):
             "near_miss": self.chk_nearmiss,
         }
         for checkbox in self.filter_checkboxes.values():
-            filters_layout.addWidget(checkbox)
-        filters_layout.addStretch()
+            checkbox_row.addWidget(checkbox)
+        checkbox_row.addStretch()
+        filters_layout.addLayout(checkbox_row)
+
+        filter_note = QLabel(
+            "Applies to Events already in the review table · changes Include, "
+            "not candidate discovery."
+        )
+        filter_note.setWordWrap(True)
+        filters_layout.addWidget(filter_note)
         layout.addWidget(filters_box)
 
         thresholds_box = QGroupBox("Candidate thresholds")
@@ -778,6 +794,12 @@ class MainWindow(QMainWindow):
             combo.currentIndexChanged.connect(self._queue_save_settings)
             combo.activated.connect(self._queue_save_settings)
             combo.editTextChanged.connect(self._queue_save_settings)
+        # A Review filter changes Include on Events already in the table as
+        # well as the creation-time default for later matching Events.
+        for key, checkbox in self.filter_checkboxes.items():
+            checkbox.toggled.connect(
+                lambda _checked, filter_key=key: self._apply_review_filter(filter_key)
+            )
 
     def _refresh_connection_icon(self, text: str) -> None:
         """Mirror the authoritative status text in the title-row icon."""
@@ -1400,7 +1422,11 @@ class MainWindow(QMainWindow):
             # The review table shows every discovered Event; discovery-side
             # session scoping decides what to scan, never what to display.
             for event in self.incidents:
-                self._insert_event_row(self.table.rowCount(), event)
+                row = self.table.rowCount()
+                # setCellWidget does not grow the table, so the Include box
+                # needs a real row before the rest of the cells are populated.
+                self.table.insertRow(row)
+                self._insert_event_row(row, event)
         finally:
             self._updating_table = False
         self._update_controls()
@@ -1564,6 +1590,31 @@ class MainWindow(QMainWindow):
         key = self._filter_key(event)
         return self.filter_checkboxes[key].isChecked()
 
+    def _apply_review_filter(self, key: str) -> None:
+        """Re-decide Include on existing Events of one Review filter type.
+
+        Only ``include`` changes: the row, its identity, its Drivers edit and
+        every run-owned field stay exactly as they were. Later matching Events
+        inherit the new checkbox state through ``_enabled_for``.
+        """
+
+        if self._loading_settings:
+            return
+        included = self.filter_checkboxes[key].isChecked()
+        for event in self.incidents:
+            if self._filter_key(event) == key:
+                event.include = included
+                self._set_event_checkbox(event, included)
+                self._apply_row_emphasis(event, included)
+        self._update_controls()
+
+    def _on_event_include_changed(self, event: Incident, checked: bool) -> None:
+        """One row's Include edit updates its emphasis, the count and Record."""
+
+        event.include = bool(checked)
+        self._apply_row_emphasis(event, event.include)
+        self._update_controls()
+
     def _set_event_checkbox(self, event: Incident, checked: bool) -> None:
         row = self._row_by_event_id.get(event.event_id)
         if row is None:
@@ -1573,6 +1624,49 @@ class MainWindow(QMainWindow):
             checkbox.blockSignals(True)
             checkbox.setChecked(checked)
             checkbox.blockSignals(False)
+
+    def _apply_row_emphasis(self, event: Incident, included: bool) -> None:
+        """Dim every cell (and the Include box) of an excluded Event's row.
+
+        Re-including restores the normal per-column colors, so a Candidate's
+        Severity and an Event's Status keep their own coding. Row visibility
+        is never touched: excluded Events stay in the review table.
+        """
+
+        row = self._row_by_event_id.get(event.event_id)
+        if row is None:
+            return
+        # setForeground emits itemChanged; guard it so a color refresh is not
+        # mistaken for a user edit to the Drivers cell.
+        previous_guard = self._updating_table
+        self._updating_table = True
+        try:
+            for column in range(self.table.columnCount()):
+                cell = self.table.item(row, column)
+                if cell is None:
+                    continue
+                color = None
+                if not included:
+                    color = QColor(EXCLUDED_TEXT_HEX)
+                elif column == 6:
+                    color = self._severity_color(event.severity)
+                elif column == 8:
+                    color = self._status_color(event.recording_status)
+                if color is None:
+                    cell.setData(Qt.ItemDataRole.ForegroundRole, None)
+                else:
+                    cell.setForeground(QBrush(color))
+        finally:
+            self._updating_table = previous_guard
+
+        checkbox = self.table.cellWidget(row, 0)
+        if isinstance(checkbox, QCheckBox):
+            checkbox.setProperty("excluded", not included)
+            checkbox.setStyleSheet(
+                f"QCheckBox {{ color: {EXCLUDED_TEXT_HEX}; }}" if not included else ""
+            )
+            checkbox.style().unpolish(checkbox)
+            checkbox.style().polish(checkbox)
 
     @staticmethod
     def _evidence_text(event: Incident) -> str:
@@ -1707,11 +1801,11 @@ class MainWindow(QMainWindow):
     def _insert_event_row(self, row: int, event: Incident) -> None:
         checkbox = QCheckBox()
         checkbox.setChecked(event.include)
+        # Include is the Recording run's selection; the handler also refreshes
+        # row emphasis, the live count and the enabled actions.
         checkbox.stateChanged.connect(
-            lambda state, current=event: setattr(current, "include", bool(state))
+            lambda state, current=event: self._on_event_include_changed(current, bool(state))
         )
-        # Include is the Recording run's selection; keep Record in sync with it.
-        checkbox.stateChanged.connect(self._update_controls)
         self.table.setCellWidget(row, 0, checkbox)
 
         frame_item = QTableWidgetItem(f"{event.frame:,}" if event.frame is not None else "Approx.")
@@ -1759,6 +1853,7 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_table = False
         self._row_by_event_id[event.event_id] = row
+        self._apply_row_emphasis(event, event.include)
 
     @staticmethod
     def _severity_color(severity: str) -> QColor | None:
@@ -1793,12 +1888,8 @@ class MainWindow(QMainWindow):
         item = self.table.item(row, 8)
         if item:
             item.setText(event.recording_status)
-            color = self._status_color(event.recording_status)
-            if color is not None:
-                item.setForeground(QBrush(color))
-            else:
-                item.setData(Qt.ItemDataRole.ForegroundRole, None)
         self._set_event_checkbox(event, event.include)
+        self._apply_row_emphasis(event, event.include)
 
     def _selected_event(self) -> Incident | None:
         row = self.table.currentRow()
@@ -2015,7 +2106,12 @@ class MainWindow(QMainWindow):
     def _discovery_unavailable_reason(self) -> str:
         return "Check iRacing before discovery or recording."
 
+    def _update_filter_count(self) -> None:
+        included = sum(1 for event in self.incidents if event.include)
+        self.filter_count.setText(f"{included} of {len(self.incidents)} Events included")
+
     def _update_controls(self) -> None:
+        self._update_filter_count()
         busy = self._activity is not None
         recording = self._activity == "record"
         has_included_events = any(event.include for event in self.incidents)
