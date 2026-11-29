@@ -2537,6 +2537,15 @@ class OverlayRecorderTests(RecorderTestCase):
 
 
 class RetryAndSafeStopRecoveryTests(RecorderTestCase):
+    def setUp(self):
+        super().setUp()
+        self._original_watcher = recorder_module.NativeVideoWatcher
+        recorder_module.NativeVideoWatcher = ImmediateWatcher
+
+    def tearDown(self):
+        recorder_module.NativeVideoWatcher = self._original_watcher
+        super().tearDown()
+
     def test_retry_reuses_usable_native_clips_without_rerecording(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

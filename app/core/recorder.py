@@ -66,8 +66,11 @@ class NativeVideoWatcher:
         """Return the newest post-capture file once its signature is stable."""
 
         deadline = time.monotonic() + max(1.0, timeout)
+        # Allow a small filesystem timestamp tolerance: on Windows/NTFS a freshly
+        # written clip can have an mtime slightly earlier than the capture-start
+        # clock sample, which would wrongly reject a valid Native clip.
         min_mtime_ns = (
-            int(capture_started_at * 1_000_000_000)
+            int(capture_started_at * 1_000_000_000) - 5_000_000
             if capture_started_at is not None else None
         )
         candidate: Path | None = None
