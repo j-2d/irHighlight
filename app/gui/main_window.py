@@ -674,15 +674,36 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table, 2)
 
+        # Progress and status log share one full-width strip below the review
+        # block. Both keep their original attributes and authoritative content;
+        # only their presentation is grouped and named for the window width.
+        status_strip = QWidget()
+        status_strip.setObjectName("statusStrip")
+        status_layout = QVBoxLayout(status_strip)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(2)
+
+        progress_label = QLabel("Progress")
+        progress_label.setObjectName("progressLabel")
+        status_layout.addWidget(progress_label)
+
         self.progress = QProgressBar()
+        self.progress.setObjectName("progressBar")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        layout.addWidget(self.progress)
+        status_layout.addWidget(self.progress)
+
+        log_label = QLabel("Status log")
+        log_label.setObjectName("statusLogLabel")
+        status_layout.addWidget(log_label)
+
         self.log = QTextEdit()
+        self.log.setObjectName("statusLog")
         self.log.setReadOnly(True)
         self.log.setMinimumHeight(90)
         self.log.setMaximumHeight(150)
-        layout.addWidget(self.log)
+        status_layout.addWidget(self.log)
+        layout.addWidget(status_strip)
 
         self.setStyleSheet(
             """
@@ -691,6 +712,7 @@ class MainWindow(QMainWindow):
             QLabel#subtitle { color:#9aa4b2; }
             QLabel#connectionStatus { color:#9cc9ff; font-weight:600; }
             QLabel#detectedTrack { color:#9aa4b2; }
+            QLabel#progressLabel, QLabel#statusLogLabel { color:#9aa4b2; font-weight:600; }
             QGroupBox { border:1px solid #394352; border-radius:8px; margin-top:8px;
                         padding:10px; font-weight:600; }
             QToolButton { border:1px solid #394352; border-radius:6px; padding:6px 10px;
