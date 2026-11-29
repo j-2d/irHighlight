@@ -14,7 +14,7 @@ Examples:
 
 Verify the result before attaching it to a PR:
 
-    powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 -Path demo.png -Expected "irHighlights"
+    powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 -Path demo.png -Expected "Player incident count increase"
 """
 
 from __future__ import annotations

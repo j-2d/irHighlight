@@ -10,7 +10,7 @@
 
 **Required.** Replace the placeholder below with a real screenshot or GIF attached to this PR. Never leave `./demo.png` in the body and never remove this section. UI changes show the visible change; other changes show the resulting output or artifact (for example the review table, Run manifest, or command output) instead of skipping the section.
 
-Never capture a Qt GUI with `QT_QPA_PLATFORM=offscreen`: that plugin renders text as empty boxes. Use `python docs/media/capture_widget.py --out demo.png --title "Candidate thresholds"` (or `--object-name`/no selector for the whole window), then verify readable text with `powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 -Path demo.png -Expected "irHighlights"` before attaching the image.
+Never capture a Qt GUI with `QT_QPA_PLATFORM=offscreen`: that plugin renders text as empty boxes. Use `python docs/media/capture_widget.py --out demo.png --title "Candidate thresholds"` (or `--object-name`/no selector for the whole window), then verify readable text with `powershell -ExecutionPolicy Bypass -File docs/media/verify_screenshot_text.ps1 -Path demo.png -Expected "Player incident count increase"` before attaching the image.
 
 ![Screenshot](./demo.png)
 
