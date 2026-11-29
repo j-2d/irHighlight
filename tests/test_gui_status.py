@@ -181,6 +181,12 @@ class StubWindow:
     _on_telemetry_sample = MainWindow._on_telemetry_sample
     _selected_session_nums_for_scan = MainWindow._selected_session_nums_for_scan
     _selected_scan_session_nums = MainWindow._selected_scan_session_nums
+    _discovery_ready = MainWindow._discovery_ready
+    _discovery_unavailable_reason = MainWindow._discovery_unavailable_reason
+    _visible_events = MainWindow._visible_events
+
+    def _rebuild_event_table(self):
+        return None
 
     def __init__(self):
         self.connection_status = FakeWidget()
@@ -219,8 +225,10 @@ class StubWindow:
         self._hint_scan_failed = False
         self._session_options = []
         self._session_checkboxes = {}
-        self._scan_sessions_mode = "race_only"
+        self._scan_sessions_mode = "current"
         self._scan_session_nums = []
+        self._current_replay_session_num = None
+        self._iracing_ready = False
 
     def _save_settings(self, announce=True):
         return None
@@ -298,6 +306,7 @@ class ScanStatusTests(unittest.TestCase):
 
     def test_official_scan_start_clears_previous_failure(self):
         window = StubWindow()
+        window._iracing_ready = True
         window._official_scan_error("SDK unavailable")
         scanners = []
 
@@ -333,6 +342,7 @@ class ScanStatusTests(unittest.TestCase):
 
     def test_hint_scan_start_clears_previous_failure(self):
         window = StubWindow()
+        window._iracing_ready = True
         window._hint_scan_error("SDK unavailable")
         captured = {}
         scanners = []
@@ -415,17 +425,20 @@ class ScanStatusTests(unittest.TestCase):
 
     def test_preflight_report_surfaces_detected_track_next_to_event_name(self):
         window = StubWindow()
+        window._update_controls = lambda: None
         worker = FakePreflightWorker()
         with patch.object(main_window_module, "PreflightWorker", lambda *args, **kwargs: worker):
             window._start_preflight()
 
-        worker.checked.emit({"track_name": "Road America - Full Course", "replay_loaded": True})
+        worker.checked.emit({"track_name": "Road America - Full Course", "replay_loaded": True, "connected": True, "session_num": 2})
 
         self.assertTrue(worker.started)
         self.assertEqual("Detected: Road America - Full Course", window.detected_track.text)
         self.assertEqual("iRacing connected • replay loaded", window.connection_status.text)
+        self.assertTrue(window._iracing_ready)
+        self.assertEqual(2, window._current_replay_session_num)
 
-        worker.checked.emit({"track_name": ""})
+        worker.checked.emit({"track_name": "", "connected": True, "session_num": 2})
         self.assertEqual("Detected: —", window.detected_track.text)
 
     def test_render_failure_status_is_logged_without_failing_the_recording(self):
@@ -441,6 +454,7 @@ class ScanStatusTests(unittest.TestCase):
             captured.update(kwargs)
             return recorder
 
+        window._iracing_ready = True
         with patch.object(main_window_module, "NativeRecorder", recorder_factory):
             window._start_recording()
 

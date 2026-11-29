@@ -137,9 +137,9 @@ class AppSettings:
         "near_miss": False,
     })
     # Session scope for official marker scans and optional telemetry hints.
-    # "race_only" selects race sessions from live SessionInfo; "all" selects all;
+    # "current" selects the current Replay Session; "all" selects all;
     # "custom" restores scan_session_nums against currently available sessions.
-    scan_sessions_mode: str = "race_only"
+    scan_sessions_mode: str = "current"
     scan_session_nums: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -171,8 +171,11 @@ class AppSettings:
             handoff = defaults.race_start_handoff
 
         scan_sessions_mode = text("scan_sessions_mode", defaults.scan_sessions_mode)
-        if scan_sessions_mode not in {"race_only", "all", "custom"}:
-            scan_sessions_mode = defaults.scan_sessions_mode
+        if scan_sessions_mode not in {"current", "all", "custom"}:
+            if scan_sessions_mode == "race_only":
+                scan_sessions_mode = "current"
+            else:
+                scan_sessions_mode = defaults.scan_sessions_mode
         raw_scan_nums = value.get("scan_session_nums", defaults.scan_session_nums)
         scan_session_nums: list[int] = []
         if isinstance(raw_scan_nums, list):
