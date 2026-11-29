@@ -17,10 +17,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QTabWidget,
+    QTextEdit,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -2003,6 +2006,98 @@ class EventTableTests(unittest.TestCase):
         self.assertTrue(all(widget.isEnabled() for widget in ordinary))
         self.assertTrue(all(widget.isEnabled() for widget in toggles))
 
+    def test_progress_and_status_log_span_full_width_beneath_review_table(self):
+        window = self.window
+        progress = window.findChild(QProgressBar, "progressBar")
+        status_log = window.findChild(QTextEdit, "statusLog")
+        self.assertIs(progress, window.progress)
+        self.assertIs(status_log, window.log)
+
+        # A single full-width host holds the block beneath the review table.
+        strip = window.findChild(QWidget, "statusStrip")
+        self.assertIsNotNone(strip)
+        root_layout = window.centralWidget().layout()
+        self.assertIsInstance(root_layout, QVBoxLayout)
+        strip_layout = strip.layout()
+        self.assertIsInstance(strip_layout, QVBoxLayout)
+        self.assertEqual(0, strip_layout.contentsMargins().left())
+        self.assertEqual(0, strip_layout.contentsMargins().right())
+        root_widgets = [
+            root_layout.itemAt(index).widget() for index in range(root_layout.count())
+        ]
+        self.assertLess(root_widgets.index(window.table), root_widgets.index(strip))
+
+        # Stable names and visible headings make the block's width observable.
+        strip_widgets = [
+            strip_layout.itemAt(index).widget() for index in range(strip_layout.count())
+        ]
+        self.assertEqual(
+            ["progressLabel", "progressBar", "statusLogLabel", "statusLog"],
+            [widget.objectName() for widget in strip_widgets],
+        )
+        self.assertEqual(["Progress", "Status log"], [
+            widget.text() for widget in strip.findChildren(QLabel)
+        ])
+        for widget in strip_widgets:
+            self.assertFalse(widget.isHidden())
+
+        # The preserved size/stretch constraints still hold.
+        self.assertEqual(220, window.table.minimumHeight())
+        self.assertEqual(90, status_log.minimumHeight())
+        self.assertEqual(150, status_log.maximumHeight())
+        self.assertEqual(
+            QHeaderView.ResizeMode.Stretch,
+            window.table.horizontalHeader().sectionResizeMode(7),
+        )
+
+        # After showing at the composed size, every sibling fills the same
+        # full width: review table, strip host, progress bar and status log.
+        window.resize(1600, 1000)
+        window.show()
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertEqual(window.table.width(), strip.width())
+        self.assertEqual(strip.width(), progress.width())
+        self.assertEqual(progress.width(), status_log.width())
+        self.assertGreater(progress.width(), 0)
+
+    def test_layout_is_composed_for_large_window_and_usable_when_narrow(self):
+        window = self.window
+        self.assertIsNone(window.findChild(QTabWidget))
+        self.assertIsNone(window.findChild(QScrollArea))
+        note = window.findChild(QLabel, "nativeOnlyNote")
+        for width, height in ((1600, 1000), (1240, 860)):
+            with self.subTest(size=f"{width}x{height}"):
+                window.resize(width, height)
+                window.show()
+                self.app.processEvents()
+                self.app.processEvents()
+
+                self.assertFalse(note.isHidden())
+                self.assertGreater(note.height(), 0)
+                for control in (
+                    window.preflight_btn, window.scan_btn, window.hints_btn,
+                    window.jump_btn, window.record_btn, window.stop_btn,
+                    window.table, window.progress, window.log,
+                ):
+                    name = control.objectName() or control.metaObject().className()
+                    with self.subTest(control=name):
+                        self.assertFalse(control.isHidden())
+                        self.assertGreater(control.width(), 0)
+                        self.assertGreater(control.height(), 0)
+                self.assertGreaterEqual(window.table.height(), 220)
+                self.assertGreaterEqual(window.log.height(), 90)
+                self.assertLessEqual(window.log.height(), 150)
+
+    def test_readme_workflow_describes_full_width_progress_and_status_log(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
+            encoding="utf-8"
+        )
+        workflow = readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        workflow = workflow.casefold()
+        self.assertIn("full-width progress", workflow)
+        self.assertIn("full-width status log", workflow)
+
     def test_layout_constraints_keep_table_log_and_native_note_intact(self):
         window = self.window
         self.assertIsNone(window.findChild(QTabWidget))
@@ -2041,15 +2136,17 @@ class EventTableTests(unittest.TestCase):
         root_widgets = [
             root_layout.itemAt(index).widget() for index in range(root_layout.count())
         ]
+        strip = window.findChild(QWidget, "statusStrip")
         for before, after in (
             (grid_host, note),
             (note, filters),
             (filters, window.table),
-            (window.table, window.progress),
-            (window.progress, window.log),
+            (window.table, strip),
         ):
             with self.subTest(before=before.objectName(), after=after.objectName()):
                 self.assertLess(root_widgets.index(before), root_widgets.index(after))
+        self.assertIs(window.progress.parent(), strip)
+        self.assertIs(window.log.parent(), strip)
 
 
 if __name__ == "__main__":
