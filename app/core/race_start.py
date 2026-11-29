@@ -5,6 +5,7 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from .event_identity import PROVENANCE_RACE_START, make_event_id
 from .models import Incident, ReplayState, TelemetrySample
 from .sdk_client import IRacingConnectionError, IRacingGateway, wait_for_frame
 
@@ -232,6 +233,7 @@ def build_race_start_incident(
     camera_index: int,
     handoff: str,
     source: str = RACE_START_SOURCE,
+    replay_tape_id: str = "",
 ) -> Incident:
     start_frame = max(0, int(start.get("frame", 0)))
     corner_frame = None
@@ -260,16 +262,17 @@ def build_race_start_incident(
         description_bits.append(f"Handoff at frame {corner_frame:,} ({(corner or {}).get('basis', 'heuristic')}).")
     else:
         description_bits.append("No first-corner trigger found; using post-roll end.")
-    event_id = f"race-start-{start.get('session_num', 'na')}-{start_frame}"
+    event_id = make_event_id(replay_tape_id, start_frame, RACE_START_KIND)
     return Incident(
         time=float(start.get("session_time") or 0.0),
         frame=start_frame,
         session_num=start.get("session_num"),
         car_idx=None,
         kind=RACE_START_KIND,
-        severity="Info",
         description=" ".join(description_bits),
         source=source,
+        provenance=PROVENANCE_RACE_START,
+        replay_tape_id=replay_tape_id,
         event_id=event_id,
         metadata=metadata,
     )
@@ -414,6 +417,7 @@ class RaceStartScanner(QThread):
                 camera_group=self.camera_group,
                 camera_index=self.camera_index,
                 handoff=self.handoff,
+                replay_tape_id=original_state.tape_id,
             )
             events.append(event)
             self.incident_found.emit(event)

@@ -1,7 +1,7 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Separate Provenance from Severity
 
-An **Event** currently carries one severity value that mixes provenance ("Official" for a replay marker) with heuristic confidence (High/Medium/Low for candidates). We separate the two: **Provenance** says where the Event came from, while **Severity** applies only to **Candidates**. This changes the Event model and makes older manifests need interpretation under the new distinction; the payoff is that a marker's provenance can no longer be mistaken for a confidence score.
+An **Event** carries two independent axes. **Provenance** says where it came from: a **Replay marker**, a telemetry **Candidate**, or a synthetic **Race start**. **Severity** is heuristic confidence and applies only to **Candidates**; **Replay marker** and **Race start** Events carry provenance alone. Older manifests remain readable by interpreting their legacy severity values under this distinction, so a marker's provenance can no longer be mistaken for a confidence score.

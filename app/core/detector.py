@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+from .event_identity import PROVENANCE_CANDIDATE, make_event_id
 from .models import TelemetrySample, Incident
 
 def _trk_loc_value(name: str, fallback: int) -> int:
@@ -21,6 +23,14 @@ def _trk_loc_value(name: str, fallback: int) -> int:
 # entry is a distinct value (in_pit_stall) and must not be treated as off-track.
 SURFACE_OFF_TRACK = _trk_loc_value("off_track", 0)
 SURFACE_ON_TRACK = _trk_loc_value("on_track", 3)
+
+
+def _candidate_discriminator(car_idx: int | None, car_idx_b: int | None) -> str:
+    """Stable car-index tiebreaker for Candidates sharing tape/frame/kind."""
+
+    primary = "none" if car_idx is None else str(car_idx)
+    secondary = "none" if car_idx_b is None else str(car_idx_b)
+    return f"car-{primary}:{secondary}"
 
 
 class IncidentDetector:
@@ -49,6 +59,12 @@ class IncidentDetector:
             frame=sample.frame,
             session_num=sample.replay_session_num,
             source=source,
+            provenance=PROVENANCE_CANDIDATE,
+            replay_tape_id=sample.replay_tape_id,
+            event_id=make_event_id(
+                sample.replay_tape_id, sample.frame, kind,
+                _candidate_discriminator(car_idx, car_idx_b),
+            ),
         )
         self.events.append(event)
 

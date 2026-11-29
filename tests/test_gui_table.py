@@ -73,7 +73,8 @@ class EventTableTests(unittest.TestCase):
             for column in range(self.window.table.columnCount())
         ]
         self.assertEqual(
-            ["Include", "Frame", "Replay time", "Drivers", "Type", "Severity", "Evidence", "Status"],
+            ["Include", "Frame", "Replay time", "Drivers", "Type",
+             "Provenance", "Severity", "Evidence", "Status"],
             headers,
         )
 
@@ -82,12 +83,13 @@ class EventTableTests(unittest.TestCase):
 
         self.assertEqual("Alice", self.window.table.item(0, 3).text())
         self.assertEqual("Replay incident marker", self.window.table.item(0, 4).text())
-        self.assertEqual("Official", self.window.table.item(0, 5).text())
-        # A marker's description repeats the marker/frame, so it is not evidence.
+        self.assertEqual("Replay marker", self.window.table.item(0, 5).text())
         self.assertEqual("—", self.window.table.item(0, 6).text())
-        self.assertEqual("Pending", self.window.table.item(0, 7).text())
+        # A marker's description repeats the marker/frame, so it is not evidence.
+        self.assertEqual("—", self.window.table.item(0, 7).text())
+        self.assertEqual("Pending", self.window.table.item(0, 8).text())
         self.assertEqual(event.event_id, self.window.table.item(0, 1).data(Qt.ItemDataRole.UserRole))
-        self.assertEqual(8, self.window.table.columnCount())
+        self.assertEqual(9, self.window.table.columnCount())
 
     def test_drivers_cell_seeds_names_and_is_the_only_editable_cell(self):
         event = self._marker(driver_names=["Alice", "Bob"], driver_name="Alice", car_idx_b=4)
@@ -97,7 +99,7 @@ class EventTableTests(unittest.TestCase):
         cell = self.window.table.item(0, 3)
         self.assertEqual("Alice, Bob, Carol", cell.text())
         self.assertTrue(cell.flags() & Qt.ItemFlag.ItemIsEditable)
-        for column in (1, 2, 4, 5, 6, 7):
+        for column in (1, 2, 4, 5, 6, 7, 8):
             self.assertFalse(
                 self.window.table.item(0, column).flags() & Qt.ItemFlag.ItemIsEditable,
                 f"column {column} must stay read-only",
@@ -112,7 +114,7 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(["Alice", "Carol"], event.driver_names)
         self.assertEqual("Alice", event.driver_name)  # camera driver stays intact
         self.assertEqual("Replay incident marker", self.window.table.item(0, 4).text())
-        self.assertEqual("Pending", self.window.table.item(0, 7).text())
+        self.assertEqual("Pending", self.window.table.item(0, 8).text())
 
         cell.setText("")
         self.assertEqual([], event.driver_names)
@@ -140,7 +142,7 @@ class EventTableTests(unittest.TestCase):
         self.window._refresh_event_row(event)
 
         self.assertEqual("Alice, Bob", self.window.table.item(0, 3).text())
-        self.assertEqual("Recorded", self.window.table.item(0, 7).text())
+        self.assertEqual("Recorded", self.window.table.item(0, 8).text())
 
     def test_blank_driver_names_show_an_empty_editable_cell(self):
         self.window._add_event(self._marker(driver_name=""))
@@ -229,29 +231,29 @@ class EventTableTests(unittest.TestCase):
         self.assertNotIn("Skipped duplicate event", self.window.log.toPlainText())
 
     def test_status_column_is_color_coded(self):
-        event = self._marker(severity="Official", frame=100, car_idx=1)
+        event = self._hint(frame=100, car_idx=1)
         self.window._add_event(event)
 
         # Pending default
-        self.assertEqual("#61afef", self.window.table.item(0, 7).foreground().color().name())
+        self.assertEqual("#61afef", self.window.table.item(0, 8).foreground().color().name())
 
         event.recording_status = "Recorded"
         self.window._refresh_event_row(event)
-        self.assertEqual("#98c379", self.window.table.item(0, 7).foreground().color().name())
+        self.assertEqual("#98c379", self.window.table.item(0, 8).foreground().color().name())
 
         event.recording_status = "Failed"
         self.window._refresh_event_row(event)
-        self.assertEqual("#e06c75", self.window.table.item(0, 7).foreground().color().name())
+        self.assertEqual("#e06c75", self.window.table.item(0, 8).foreground().color().name())
 
     def test_severity_column_is_color_coded(self):
-        self.window._add_event(self._marker(severity="Official", frame=100, car_idx=1))
+        self.window._add_event(self._hint(kind="Spin", severity="High", frame=100, car_idx=1))
         self.window._add_event(self._hint(kind="Spin", severity="Medium", frame=1000, car_idx=2))
         self.window._add_event(self._hint(kind="Off-track", severity="Low", frame=2000, car_idx=3))
 
-        official = self.window.table.item(0, 5).foreground().color().name()
-        medium = self.window.table.item(1, 5).foreground().color().name()
-        low = self.window.table.item(2, 5).foreground().color().name()
-        self.assertEqual("#e06c75", official)
+        high = self.window.table.item(0, 6).foreground().color().name()
+        medium = self.window.table.item(1, 6).foreground().color().name()
+        low = self.window.table.item(2, 6).foreground().color().name()
+        self.assertEqual("#e06c75", high)
         self.assertEqual("#e5c07b", medium)
         self.assertEqual("#61afef", low)
 
@@ -282,7 +284,7 @@ class EventTableTests(unittest.TestCase):
             with self.subTest(status=status):
                 event.recording_status = status
                 self.window._refresh_event_row(event)
-                self.assertEqual(status, self.window.table.item(0, 7).text())
+                self.assertEqual(status, self.window.table.item(0, 8).text())
 
     def test_severity_color_unknowns_have_no_override(self):
         cases = [
@@ -333,7 +335,7 @@ class EventTableTests(unittest.TestCase):
         # The event already in the list (the official marker) wins.
         self.assertEqual("Replay incident marker", self.window.incidents[0].kind)
         self.assertEqual(3, self.window.incidents[0].car_idx)
-        self.assertEqual("—", self.window.table.item(0, 6).text())
+        self.assertEqual("—", self.window.table.item(0, 7).text())
         self.assertIn("Skipped duplicate event", self.window.log.toPlainText())
 
     def test_unknown_car_hints_are_not_collapsed(self):
@@ -517,7 +519,7 @@ class EventTableTests(unittest.TestCase):
 
         self.window._add_event(hint)
 
-        self.assertEqual("High yaw rate (1.4 rad/s)", self.window.table.item(0, 6).text())
+        self.assertEqual("High yaw rate (1.4 rad/s)", self.window.table.item(0, 7).text())
 
     def test_different_cars_and_sessions_are_not_collapsed(self):
         self.window._add_event(self._marker())
@@ -525,6 +527,64 @@ class EventTableTests(unittest.TestCase):
         self.window._add_event(self._marker(session_num=1))
 
         self.assertEqual(3, self.window.table.rowCount())
+
+    def test_provenance_and_severity_are_separate_table_axes(self):
+        race_start = Incident(
+            time=1.0, frame=100, session_num=0, kind="Race start", severity="Info",
+            description="Race start", source="Race start detector",
+        )
+        marker = self._marker(frame=600, time=10.0)
+        candidate = self._hint(frame=3600, time=60.0, car_idx=2, severity="Medium")
+
+        for event in (marker, race_start, candidate):
+            self.window._add_event(event)
+
+        rows = [
+            ("Race start", "—"),
+            ("Replay marker", "—"),
+            ("Candidate", "Medium"),
+        ]
+        for row, (provenance, severity) in enumerate(rows):
+            with self.subTest(row=row):
+                self.assertEqual(provenance, self.window.table.item(row, 5).text())
+                self.assertEqual(severity, self.window.table.item(row, 6).text())
+        # The placeholder is deliberately uncoloured; only a Candidate's
+        # confidence gets a severity colour.
+        self.assertIsNone(self.window.table.item(0, 6).data(Qt.ItemDataRole.ForegroundRole))
+        self.assertIsNone(self.window.table.item(1, 6).data(Qt.ItemDataRole.ForegroundRole))
+        self.assertIsNotNone(self.window.table.item(2, 6).data(Qt.ItemDataRole.ForegroundRole))
+
+    def test_two_candidates_sharing_tape_frame_and_kind_both_get_rows(self):
+        first = self._hint(
+            kind="Off-track", severity="Low", frame=660, time=11.0,
+            car_idx=0, driver_name="Alice", replay_tape_id="tape-a",
+            event_id="evt-alice",
+        )
+        second = self._hint(
+            kind="Off-track", severity="Low", frame=660, time=11.0,
+            car_idx=1, driver_name="Bob", replay_tape_id="tape-a",
+            event_id="evt-bob",
+        )
+
+        self.window._add_event(first)
+        self.window._add_event(second)
+
+        self.assertEqual(2, self.window.table.rowCount())
+        self.assertEqual(
+            {first.event_id, second.event_id},
+            {
+                self.window.table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+                for row in range(self.window.table.rowCount())
+            },
+        )
+        self.assertEqual(
+            ["Alice", "Bob"],
+            [self.window.table.item(row, 3).text() for row in range(2)],
+        )
+        self.assertEqual(
+            ["Off-track", "Off-track"],
+            [self.window.table.item(row, 4).text() for row in range(2)],
+        )
 
 
 if __name__ == "__main__":

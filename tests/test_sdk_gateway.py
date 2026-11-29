@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.core import sdk_client
+from app.core.event_identity import SESSION_TAPE_ID
 from app.core.models import Incident, ReplayState
 from app.core.sdk_client import IRacingConnectionError
 
@@ -300,6 +301,33 @@ class IRacingGatewayTests(unittest.TestCase):
         self.assertEqual([], sample.car_lap_dist_pct)
         self.assertEqual(120, sample.frame)
         self.assertEqual(4, sample.player_car_idx)
+
+    def test_replay_tape_id_fingerprints_metadata_and_falls_back(self):
+        self.gateway.connect()
+        sdk = self.fake_sdk.latest
+        sdk.values["WeekendInfo"] = {
+            "TrackDisplayName": "Road America", "TrackConfigName": "Full Course",
+        }
+        sdk.values["SessionInfo"] = {
+            "Sessions": [{"SessionNum": 0, "SessionType": "Race", "SessionName": "Race"}],
+        }
+
+        first = self.gateway.replay_state().tape_id
+        self.assertEqual(first, self.gateway.replay_state().tape_id)
+        self.assertEqual(first, self.gateway.telemetry_sample().replay_tape_id)
+        sdk.values["WeekendInfo"]["TrackDisplayName"] = "Other Track"
+        self.assertNotEqual(first, self.gateway.replay_state().tape_id)
+
+        class EmptySDK(self.fake_sdk):
+            def __init__(self):
+                self.is_connected = True
+                self.values = {}
+
+        empty = sdk_client.IRacingGateway(
+            sdk_factory=EmptySDK, irsdk_module=self.fake_module
+        )
+        empty.connect()
+        self.assertEqual(SESSION_TAPE_ID, empty.replay_state().tape_id)
 
 
 class WaitForFrameTests(unittest.TestCase):

@@ -32,12 +32,14 @@ from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 from app.core.models import Incident  # noqa: E402
 from app.gui.main_window import MainWindow  # noqa: E402
 
+# frame, seconds, driver, kind, provenance, severity, source, description.
+# Markers and Race starts carry provenance alone; only Candidates have severity.
 SAMPLE_EVENTS = [
-    (120, 2.0, "", "Race start", "Info", "Race start detector", "Far camera plan"),
-    (3240, 54.0, "M. Rivera", "Contact", "official", "iRacing replay marker", ""),
-    (8880, 148.0, "J. Okafor", "Spin", "high", "Telemetry heuristic", "Yaw spike off throttle"),
-    (14220, 237.0, "T. Chen", "Off-track", "medium", "Telemetry heuristic", "Surface 4 for 1.3 s"),
-    (20760, 346.0, "M. Rivera", "Near-miss candidate", "low", "Telemetry heuristic", "0.4 m gap"),
+    (120, 2.0, "", "Race start", "Race start", None, "Race start detector", "Far camera plan"),
+    (3240, 54.0, "M. Rivera", "Replay incident marker", "Replay marker", None, "iRacing replay marker", ""),
+    (8880, 148.0, "J. Okafor", "Spin", "Candidate", "high", "Telemetry heuristic", "Yaw spike off throttle"),
+    (14220, 237.0, "T. Chen", "Off-track", "Candidate", "medium", "Telemetry heuristic", "Surface 4 for 1.3 s"),
+    (20760, 346.0, "M. Rivera", "Near-miss candidate", "Candidate", "low", "Telemetry heuristic", "0.4 m gap"),
 ]
 
 
@@ -77,11 +79,12 @@ def main() -> None:
     app.processEvents()
     app.processEvents()  # let the initial layout settle
 
-    for frame, seconds, driver, kind, severity, source, description in SAMPLE_EVENTS:
+    for frame, seconds, driver, kind, provenance, severity, source, description in SAMPLE_EVENTS:
         window._add_event(
             Incident(
                 time=seconds,
                 kind=kind,
+                provenance=provenance,
                 severity=severity,
                 description=description,
                 frame=frame,

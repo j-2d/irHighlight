@@ -19,7 +19,7 @@ The event table lists official replay markers and optional telemetry candidates;
 
 ![irHighlights review window](docs/media/review-window.png)
 
-Each row shows the replay frame, time, driver, event type, severity, evidence, and recording status.
+Each row shows the replay frame, time, driver, event type, provenance, severity, evidence, and recording status. Severity appears only for Candidates; Replay markers and Race starts carry provenance alone.
 
 ![Event review table](docs/media/event-review.png)
 
@@ -97,7 +97,7 @@ Selected output directory contents:
 - `highlights.mp4`: the final output the app opens when recording finishes or is stopped safely. When overlays render, this is the overlaid video; without overlays the combined highlight keeps its timestamped name instead.
 - `highlights_YYYYMMDD_HHMMSS.mp4` (or iRacing's native extension for single-clip runs): the untouched combined native video produced during the run. After a successful overlay render it is renamed `<stem>_raw<suffix>` (for example `highlights_YYYYMMDD_HHMMSS_raw.mp4`). If rendering fails it stays at its original path, which is still the path recorded in the manifest.
 - `highlights_raw.mp4`: a copy of a *pre-existing* `highlights.mp4` from an earlier run, made before a new overlaid output replaces it. It is not the raw combine from the current run.
-- `highlight_manifest.json`: schema version, event frames, settings, clip paths, recording status, detected track/event name, render plan, and per-stage overlay status. Older manifests remain readable.
+- `highlight_manifest.json`: schema version 3, event frames, settings, clip paths, recording status, detected track/event name, render plan, and per-stage overlay status. Older manifests keep their existing event ids and load with defaults for provenance and replay tape.
 - `preroll.mp4`: the rendered intro (B-roll footage when captured, otherwise a plain title card).
 - `*.ass`: UTF-8 subtitle cue files used for the intro and each overlaid clip.
 - `clip_###_*`: native copies of each captured incident. With overlays enabled these are intentionally retained so an overlay failure can never drop an incident from the final video. With overlays disabled they are deleted only after a successful combined highlight is created; if FFmpeg is unavailable, `ass`/`libass` is missing, or clips cannot be concatenated, the native clips (and any combined video that was successfully created) are preserved.

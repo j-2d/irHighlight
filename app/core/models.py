@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
+from .event_identity import PROVENANCE_CANDIDATE, infer_provenance
+
 
 @dataclass
 class TelemetrySample:
@@ -21,6 +23,7 @@ class TelemetrySample:
     car_lap_dist_pct: list[float]
     replay_session_num: int = 0
     is_replay_playing: bool = False
+    replay_tape_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class ReplayState:
     session_num: int
     is_playing: bool
     camera_car_idx: int = -1
+    tape_id: str = ""
 
     @property
     def total_frames(self) -> int:
@@ -50,13 +54,16 @@ class ReplayState:
 class Incident:
     time: float
     kind: str
-    severity: str
-    description: str
+    description: str = ""
+    severity: Optional[str] = None
     car_idx: Optional[int] = None
     include: bool = True
     frame: Optional[int] = None
     session_num: Optional[int] = None
     source: str = "Telemetry heuristic"
+    provenance: str = ""
+    replay_tape_id: str = ""
+    # Legacy fallback only: producers pass the stable tape/frame/kind id.
     event_id: str = field(default_factory=lambda: uuid4().hex)
     recording_status: str = "Pending"
     output_path: Optional[str] = None
@@ -73,8 +80,20 @@ class Incident:
     # An explicit empty list must not be reseeded from the camera/driver map.
     drivers_edited: bool = False
 
-    def to_dict(self):
-        return asdict(self)
+    def __post_init__(self) -> None:
+        if not self.provenance:
+            self.provenance = infer_provenance(self.kind, self.source)
+        # Severity belongs to Candidates alone. Legacy rows that carried
+        # "Official"/"Info" in this slot are honest without rewriting fixtures:
+        # their provenance is inferred above and their severity is dropped.
+        if self.provenance != PROVENANCE_CANDIDATE:
+            self.severity = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if self.provenance != PROVENANCE_CANDIDATE:
+            data.pop("severity", None)
+        return data
 
 
 @dataclass

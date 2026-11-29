@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.detector import IncidentDetector
+from app.core.event_identity import provenance_label
 from app.core.models import Incident
 from app.core.recorder import NativeRecorder
 from app.core.sdk_client import (
@@ -441,9 +442,10 @@ class MainWindow(QMainWindow):
         filters_layout.addWidget(self.hints_btn)
         layout.addWidget(filters_box)
 
-        self.table = QTableWidget(0, 8)
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
-            ["Include", "Frame", "Replay time", "Drivers", "Type", "Severity", "Evidence", "Status"]
+            ["Include", "Frame", "Replay time", "Drivers", "Type",
+             "Provenance", "Severity", "Evidence", "Status"]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -459,9 +461,9 @@ class MainWindow(QMainWindow):
         self.table.itemChanged.connect(self._on_driver_names_changed)
         self.table.itemSelectionChanged.connect(self._update_controls)
         header = self.table.horizontalHeader()
-        for column in (0, 1, 2, 3, 4, 5, 7):
+        for column in (0, 1, 2, 3, 4, 5, 6, 8):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table, 2)
 
         actions = QHBoxLayout()
@@ -1255,6 +1257,18 @@ class MainWindow(QMainWindow):
                  else max(0, round(event.time * 60)))
         return session, frame
 
+    @staticmethod
+    def _provenance_text(event: Incident) -> str:
+        """Provenance is shown for every Event; unknown values are not guessed."""
+
+        return provenance_label(event.provenance)
+
+    @staticmethod
+    def _severity_text(event: Incident) -> str:
+        """Only Candidates carry severity; others show a neutral placeholder."""
+
+        return str(event.severity or "").strip() or "—"
+
     def _add_event(self, event: Incident) -> None:
         if event.event_id in self._events_by_id:
             return
@@ -1300,17 +1314,18 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_table = False
         self.table.setItem(row, 4, QTableWidgetItem(event.kind))
-        sev_item = QTableWidgetItem(event.severity)
+        self.table.setItem(row, 5, QTableWidgetItem(self._provenance_text(event)))
+        sev_item = QTableWidgetItem(self._severity_text(event))
         sev_color = self._severity_color(event.severity)
         if sev_color is not None:
             sev_item.setForeground(QBrush(sev_color))
-        self.table.setItem(row, 5, sev_item)
-        self.table.setItem(row, 6, QTableWidgetItem(self._evidence_text(event)))
+        self.table.setItem(row, 6, sev_item)
+        self.table.setItem(row, 7, QTableWidgetItem(self._evidence_text(event)))
         status_item = QTableWidgetItem(event.recording_status)
         status_color = self._status_color(event.recording_status)
         if status_color is not None:
             status_item.setForeground(QBrush(status_color))
-        self.table.setItem(row, 7, status_item)
+        self.table.setItem(row, 8, status_item)
         # Apply edit flags after every item exists: a later setItem would
         # otherwise replace a cell and restore its default editable flags.
         self._updating_table = True
@@ -1359,7 +1374,7 @@ class MainWindow(QMainWindow):
         row = self._row_by_event_id.get(event.event_id)
         if row is None:
             return
-        item = self.table.item(row, 7)
+        item = self.table.item(row, 8)
         if item:
             item.setText(event.recording_status)
             color = self._status_color(event.recording_status)
