@@ -187,6 +187,7 @@ class CancellableWorker:
 class StubWindow:
     """Exercise MainWindow handlers without creating Qt widgets or settings."""
 
+    _race_start_progress = MainWindow._race_start_progress
     _official_marker_found = MainWindow._official_marker_found
     _official_scan_complete = MainWindow._official_scan_complete
     _hint_scan_error = MainWindow._hint_scan_error
@@ -305,6 +306,12 @@ class ErrorDialogWindow(StubWindow):
 
 
 class ScanStatusTests(unittest.TestCase):
+    def test_race_start_progress_logs_sample_count_not_replay_markers(self):
+        window = StubWindow()
+        window._race_start_progress(3, 10)
+
+        self.assertEqual(["Collected 3 Race start sample(s)…"], window.logs)
+
     @staticmethod
     def _event():
         return Incident(time=1.0, kind="Replay incident marker", severity="Official",

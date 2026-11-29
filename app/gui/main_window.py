@@ -1418,7 +1418,7 @@ class MainWindow(QMainWindow):
         self.race_start_scanner.start()
 
     def _race_start_progress(self, count: int, _limit: int) -> None:
-        self._log(f"Found {count} replay marker(s)…")
+        self._log(f"Collected {count} Race start sample(s)…")
 
     def _race_start_error(self, message: str) -> None:
         self.connection_status.setText("Race start scan failed")
