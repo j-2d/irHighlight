@@ -53,6 +53,28 @@ def connect_scanner(scanner):
     return collected
 
 
+class RecorderTestCase(unittest.TestCase):
+    """Base for recorder tests: never discover FFmpeg from the host PATH.
+
+    ``recorder.py`` imports ``find_ffmpeg`` into its own module namespace, so
+    patching ``app.core.ffmpeg.find_ffmpeg`` (or ``shutil.which``) alone does
+    not make these tests hermetic. Patch the imported name here; tests that
+    exercise the no-FFmpeg fallback opt in explicitly via ``force_no_ffmpeg``.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._find_ffmpeg_patch = patch.object(
+            recorder_module, "find_ffmpeg", return_value="ffmpeg"
+        )
+        self.find_ffmpeg = self._find_ffmpeg_patch.start()
+        self.addCleanup(self._find_ffmpeg_patch.stop)
+
+    def force_no_ffmpeg(self):
+        """Make ``find_ffmpeg()`` report no FFmpeg for the current test."""
+        self.find_ffmpeg.return_value = None
+
+
 class FakeGateway:
     """Minimal stand-in for IRacingGateway used to exercise worker threads."""
 
@@ -679,13 +701,15 @@ class OfficialIncidentScannerTests(unittest.TestCase):
         self.assertNotEqual([e.event_id for e in events], [e.event_id for e in other_tape])
 
 
-class NativeRecorderTests(unittest.TestCase):
+class NativeRecorderTests(RecorderTestCase):
     def setUp(self):
+        super().setUp()
         self._original_watcher = recorder_module.NativeVideoWatcher
         recorder_module.NativeVideoWatcher = ImmediateWatcher
 
     def tearDown(self):
         recorder_module.NativeVideoWatcher = self._original_watcher
+        super().tearDown()
 
     def test_records_each_selected_incident_and_writes_manifest(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -713,8 +737,8 @@ class NativeRecorderTests(unittest.TestCase):
             errors = []
             recorder.error.connect(errors.append)
 
-            with patch.object(recorder_module.shutil, "which", return_value=None):
-                recorder.run()
+            self.force_no_ffmpeg()
+            recorder.run()
 
             self.assertEqual([], errors)
             # Only the two included events are captured.
@@ -1305,8 +1329,7 @@ class NativeRecorderTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, "", "")
 
             recorder._run_ffmpeg = fake_run_ffmpeg
-            with patch.object(recorder_module.shutil, "which", return_value="ffmpeg"):
-                recorder.run()
+            recorder.run()
 
             self.assertEqual(1, len(done))
             final_output = Path(done[0])
@@ -1566,13 +1589,15 @@ def make_incident(frame: int = 600) -> Incident:
     )
 
 
-class OverlayRecorderTests(unittest.TestCase):
+class OverlayRecorderTests(RecorderTestCase):
     def setUp(self):
+        super().setUp()
         self._original_watcher = recorder_module.NativeVideoWatcher
         recorder_module.NativeVideoWatcher = ImmediateWatcher
 
     def tearDown(self):
         recorder_module.NativeVideoWatcher = self._original_watcher
+        super().tearDown()
 
     def test_broll_pass_captures_file_and_restores_camera(self):
         with tempfile.TemporaryDirectory() as temporary:
