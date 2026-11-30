@@ -149,7 +149,7 @@ def _fetch_driver_names(log=None) -> dict[int, str]:
     except Exception as exc:
         if log is not None:
             try:
-                log(f"Driver names unavailable for candidate scan: {exc}")
+                log(f"Driver names unavailable: {exc}")
             except Exception:
                 pass
         return {}
@@ -183,6 +183,10 @@ class MainWindow(QMainWindow):
         self._hint_scan_failed = False
         self._updating_table = False
         self._driver_names: dict[int, str] = {}
+        # Driver identity is the car index plus the name iRacing reported.
+        # Inclusion is kept per identity so a refresh cannot revive a saved
+        # exclusion or apply one to a different driver at the same index.
+        self.driver_inventory: dict[tuple[int, str], bool] = {}
         # Programmatic widget updates in _apply_settings must not be saved.
         self._loading_settings = False
         self._save_error_reported = False
@@ -208,6 +212,60 @@ class MainWindow(QMainWindow):
             driver_names=driver_names,
             thresholds=self._current_settings.candidate_thresholds,
         )
+
+    def _saved_driver_exclusions(self) -> set[tuple[int, str]]:
+        """Only car-index/name pairs saved as exclusions affect inclusion."""
+
+        excluded: set[tuple[int, str]] = set()
+        for entry in getattr(self._current_settings, "excluded_drivers", []):
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("driver_name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            try:
+                car_index = int(entry.get("car_idx"))
+            except (TypeError, ValueError):
+                continue
+            excluded.add((car_index, name))
+        return excluded
+
+    def _refresh_driver_inventory(self, driver_names: dict[int, str] | None) -> None:
+        """Rebuild the driver list from the replay, never from Events."""
+
+        excluded = self._saved_driver_exclusions()
+        inventory: dict[tuple[int, str], bool] = {}
+        for car_index, name in sorted(
+            (driver_names or {}).items(),
+            key=lambda item: (str(item[1]).casefold(), item[0]),
+        ):
+            if not isinstance(name, str) or not name.strip():
+                continue
+            key = (int(car_index), name)
+            # Only exclusions are saved, so they are the source of truth on
+            # every refresh. An identity absent from them is included.
+            inventory[key] = key not in excluded
+        self.driver_inventory = inventory
+        self._render_driver_inventory()
+
+    def _render_driver_inventory(self) -> None:
+        while self.drivers_options_layout.count():
+            item = self.drivers_options_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        for (car_index, name), included in self.driver_inventory.items():
+            option = QCheckBox(name)
+            option.setObjectName("driverOption")
+            option.setAccessibleName(name)
+            option.setToolTip(f"Car index {car_index}: {name}")
+            option.setChecked(included)
+            option.setProperty("car_idx", car_index)
+            option.setProperty("driver_name", name)
+            self.drivers_options_layout.addWidget(option)
+        self.drivers_empty.setVisible(not self.driver_inventory)
+        self.drivers_options.setVisible(bool(self.driver_inventory))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -603,6 +661,19 @@ class MainWindow(QMainWindow):
         filter_note.setWordWrap(True)
         filters_layout.addWidget(filter_note)
         layout.addWidget(filters_box)
+
+        drivers_box = QGroupBox("Drivers to include")
+        drivers_box.setObjectName("driverInventory")
+        drivers_layout = QVBoxLayout(drivers_box)
+        self.drivers_empty = QLabel("No replay drivers available")
+        self.drivers_empty.setObjectName("driversEmpty")
+        drivers_layout.addWidget(self.drivers_empty)
+        self.drivers_options = QWidget()
+        self.drivers_options.setObjectName("driverOptions")
+        self.drivers_options_layout = QVBoxLayout(self.drivers_options)
+        self.drivers_options_layout.setContentsMargins(0, 0, 0, 0)
+        drivers_layout.addWidget(self.drivers_options)
+        filters_layout.addWidget(drivers_box)
 
         thresholds_box = QGroupBox("Candidate thresholds")
         thresholds_layout = QVBoxLayout(thresholds_box)
@@ -1447,12 +1518,21 @@ class MainWindow(QMainWindow):
         sessions = details.get("sessions")
         if isinstance(sessions, list):
             self._apply_session_options(sessions)
+        # The full driver list belongs to the loaded replay, not to discovery.
+        # Fetch it as soon as preflight reports a replay, before any scan runs.
+        names = (
+            _fetch_driver_names(self._log)
+            if self._iracing_ready and details.get("replay_loaded")
+            else {}
+        )
+        self._refresh_driver_inventory(names)
         self._rebuild_event_table()
         self._update_controls()
 
     def _preflight_error(self, message: str) -> None:
         self._iracing_ready = False
         self._current_replay_session_num = None
+        self._refresh_driver_inventory({})
         self.connection_status.setText("iRacing unavailable — click Check iRacing before discovery or recording")
         self._set_connection_state("unavailable")
         self._update_controls()
