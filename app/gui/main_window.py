@@ -189,6 +189,7 @@ class MainWindow(QMainWindow):
         # Inclusion is kept per identity so a refresh cannot revive a saved
         # exclusion or apply one to a different driver at the same index.
         self.driver_inventory: dict[tuple[int, str], bool] = {}
+        self._driver_option_checkboxes: list[QCheckBox] = []
         # Programmatic widget updates in _apply_settings must not be saved.
         self._loading_settings = False
         self._save_error_reported = False
@@ -251,12 +252,17 @@ class MainWindow(QMainWindow):
         self._render_driver_inventory()
 
     def _render_driver_inventory(self) -> None:
+        for option in self._driver_option_checkboxes:
+            if option in self._settings_controls:
+                self._settings_controls.remove(option)
+        self._driver_option_checkboxes = []
         while self.drivers_options_layout.count():
             item = self.drivers_options_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
+        recording = self._activity == "record"
         for (car_index, name), included in self.driver_inventory.items():
             option = QCheckBox(name)
             option.setObjectName("driverOption")
@@ -265,6 +271,16 @@ class MainWindow(QMainWindow):
             option.setChecked(included)
             option.setProperty("car_idx", car_index)
             option.setProperty("driver_name", name)
+            option.toggled.connect(
+                lambda checked, identity=(car_index, name): self._on_driver_option_toggled(
+                    checked, identity
+                )
+            )
+            # Driver selection is a setting, so a Recording run locks these
+            # controls like every other setting control.
+            option.setEnabled(not recording)
+            self._driver_option_checkboxes.append(option)
+            self._settings_controls.append(option)
             self.drivers_options_layout.addWidget(option)
         self.drivers_empty.setVisible(not self.driver_inventory)
         self.drivers_options.setVisible(bool(self.driver_inventory))
@@ -1842,19 +1858,95 @@ class MainWindow(QMainWindow):
         checkbox = self.filter_checkboxes.get(key)
         return checkbox.isChecked() if checkbox is not None else True
 
+    def _event_driver_keys(self, event: Incident) -> list[tuple[int, str]]:
+        """Reported car-index/name identities of an Event's drivers.
+
+        The user-editable Drivers cell is never a key. A driver whose name was
+        not reported cannot be excluded, so it contributes no key and cannot
+        veto inclusion.
+        """
+
+        def reported_name(car_index: int | None, fallback: str = "") -> str | None:
+            if car_index is None:
+                return None
+            name = self._driver_names.get(int(car_index))
+            if isinstance(name, str) and name.strip():
+                return name
+            matches = [
+                driver_name
+                for (index, driver_name) in self.driver_inventory
+                if index == int(car_index)
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            return fallback if fallback.strip() else None
+
+        keys: list[tuple[int, str]] = []
+        primary = reported_name(event.car_idx, event.driver_name)
+        if primary is not None and event.car_idx is not None:
+            keys.append((int(event.car_idx), primary))
+        secondary = reported_name(event.car_idx_b)
+        if secondary is not None and event.car_idx_b is not None:
+            keys.append((int(event.car_idx_b), secondary))
+        return keys
+
+    def _included_event(self, event: Incident) -> bool:
+        """The single inclusion predicate shared by all Events.
+
+        An Event is included when its Event type is enabled and it has no
+        known driver identity or at least one of its drivers is selected.
+        """
+
+        if not self._enabled_for(event):
+            return False
+        keys = self._event_driver_keys(event)
+        return not keys or any(self.driver_inventory.get(key, True) for key in keys)
+
+    def _on_driver_option_toggled(
+        self, checked: bool, identity: tuple[int, str]
+    ) -> None:
+        """A driver toggle re-decides Include without rescanning the replay."""
+
+        if self._loading_settings or self._activity == "record":
+            return
+        self.driver_inventory[identity] = bool(checked)
+        # Only exclusions are persisted. Start from the saved set so an
+        # exclusion for a driver absent from the current replay is not lost
+        # when a different driver's option changes.
+        exclusions = self._saved_driver_exclusions()
+        if checked:
+            exclusions.discard(identity)
+        else:
+            exclusions.add(identity)
+        self._current_settings = replace(
+            self._current_settings,
+            excluded_drivers=[
+                {"car_idx": index, "driver_name": name}
+                for index, name in sorted(exclusions)
+            ],
+        )
+        self._queue_save_settings()
+        for event in self.incidents:
+            included = self._included_event(event)
+            event.include = included
+            self._set_event_checkbox(event, included)
+            self._apply_row_emphasis(event, included)
+        self._update_controls()
+
     def _apply_review_filter(self, key: str) -> None:
         """Re-decide Include on existing Events of one Review filter type.
 
         Only ``include`` changes: the row, its identity, its Drivers edit and
         every run-owned field stay exactly as they were. Later matching Events
-        inherit the new checkbox state through ``_enabled_for``.
+        inherit the current filter and driver selection through
+        ``_included_event``.
         """
 
         if self._loading_settings:
             return
-        included = self.filter_checkboxes[key].isChecked()
         for event in self.incidents:
             if self._filter_key(event) == key:
+                included = self._included_event(event)
                 event.include = included
                 self._set_event_checkbox(event, included)
                 self._apply_row_emphasis(event, included)
@@ -2033,7 +2125,7 @@ class MainWindow(QMainWindow):
             return
         # A new Event starts from the current source toggle; it never rewrites
         # the review decision on an Event that is already in the table.
-        event.include = event.include and self._enabled_for(event)
+        event.include = event.include and self._included_event(event)
         keys = [self._event_order_key(existing) for existing in self.incidents]
         # bisect_right keeps events with the same replay position in the order
         # they were discovered, so equal keys never reorder earlier rows.
