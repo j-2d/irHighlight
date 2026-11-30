@@ -574,6 +574,13 @@ class MainWindow(QMainWindow):
         self.filter_count.setStyleSheet("font-weight: bold;")
         heading_row.addWidget(self.filter_count)
         heading_row.addStretch()
+        self.chk_autoscroll = QCheckBox("Autoscroll to latest Event")
+        self.chk_autoscroll.setObjectName("autoscrollToggle")
+        self.chk_autoscroll.setToolTip(
+            "Follow the most recently added or Status-updated Event in the review table."
+        )
+        self.chk_autoscroll.setChecked(True)
+        heading_row.addWidget(self.chk_autoscroll)
         filters_layout.addLayout(heading_row)
 
         checkbox_row = QHBoxLayout()
@@ -778,6 +785,7 @@ class MainWindow(QMainWindow):
             self.overlay_height,
             self.overlay_fps,
             *self.filter_checkboxes.values(),
+            self.chk_autoscroll,
             self.threshold_player_incident,
             self.threshold_offtrack,
             self.threshold_spin,
@@ -821,6 +829,7 @@ class MainWindow(QMainWindow):
             self.broll_enabled,
             self.leaderboard_enabled,
             *self.filter_checkboxes.values(),
+            self.chk_autoscroll,
         ):
             checkbox.toggled.connect(self._queue_save_settings)
         for combo in (self.camera_group_combo, self.race_start_camera_combo):
@@ -941,6 +950,7 @@ class MainWindow(QMainWindow):
             self.chk_spin.setChecked(filters.get("spin", True))
             self.chk_offtrack.setChecked(filters.get("offtrack", True))
             self.chk_nearmiss.setChecked(filters.get("near_miss", False))
+            self.chk_autoscroll.setChecked(settings.autoscroll_enabled)
             thresholds = settings.candidate_thresholds
             self.threshold_player_incident.setValue(
                 thresholds.get("player_incident", DEFAULT_CANDIDATE_THRESHOLDS["player_incident"])
@@ -1009,6 +1019,7 @@ class MainWindow(QMainWindow):
             },
             scan_sessions_mode=self._scan_sessions_mode,
             scan_session_nums=sorted(self._selected_scan_session_nums()),
+            autoscroll_enabled=self.chk_autoscroll.isChecked(),
         )
 
     def _save_settings(self, announce: bool = True) -> None:
@@ -1846,6 +1857,8 @@ class MainWindow(QMainWindow):
     def _follow_event_activity(self, event: Incident) -> None:
         """Bring the latest Event activity into view without changing its data."""
 
+        if not self.chk_autoscroll.isChecked():
+            return
         row = self._row_by_event_id.get(event.event_id)
         if row is None:
             return

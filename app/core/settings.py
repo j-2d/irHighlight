@@ -170,6 +170,8 @@ class AppSettings:
     candidate_advanced_expanded: bool = False
     overlay_advanced_expanded: bool = False
 
+    # Review-table autoscroll follows the latest Event activity by default.
+    autoscroll_enabled: bool = True
     # Driver filters. Only exclusions are saved; every other driver in the
     # loaded replay is included. An exclusion is keyed by the car index and the
     # driver name iRacing reported for it, so a reused index cannot exclude a
@@ -326,6 +328,9 @@ class AppSettings:
             ),
             "overlay_advanced_expanded": boolean(
                 "overlay_advanced_expanded", defaults.overlay_advanced_expanded
+            ),
+            "autoscroll_enabled": boolean(
+                "autoscroll_enabled", defaults.autoscroll_enabled
             ),
             "hide_excluded": boolean("hide_excluded", defaults.hide_excluded),
             "event_types_expanded": boolean(
