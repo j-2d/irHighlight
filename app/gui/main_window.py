@@ -56,8 +56,10 @@ from app.core.settings import (
     DEFAULT_CANDIDATE_THRESHOLDS,
     AppSettings,
     SettingsStore,
+    default_event_type_filters,
     default_output_dir,
     default_video_dir,
+    event_type_options,
     resolve_camera_group_number,
 )
 
@@ -266,6 +268,7 @@ class MainWindow(QMainWindow):
             self.drivers_options_layout.addWidget(option)
         self.drivers_empty.setVisible(not self.driver_inventory)
         self.drivers_options.setVisible(bool(self.driver_inventory))
+        self._update_drivers_button()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -622,44 +625,94 @@ class MainWindow(QMainWindow):
         sessions_layout.addWidget(sessions_note)
         settings_grid.addWidget(sessions_box, 1, 0)
 
-        filters_box = QGroupBox("Review filters — included Event types")
-        filters_box.setObjectName("reviewFilters")
-        filters_layout = QVBoxLayout(filters_box)
-        heading_row = QHBoxLayout()
-        heading_row.setObjectName("filterHeadingRow")
+        # The review toolbar keeps the live count and drawer controls visible
+        # while the option panels open only on demand. Its grid wraps to a
+        # second row so no control is pushed beyond the window at desktop
+        # widths.
+        toolbar = QWidget()
+        toolbar.setObjectName("reviewToolbar")
+        toolbar_layout = QGridLayout(toolbar)
+        toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar_layout.setHorizontalSpacing(12)
+        toolbar_layout.setVerticalSpacing(4)
         self.filter_count = QLabel("0 of 0 Events included")
         self.filter_count.setObjectName("filterCount")
         self.filter_count.setStyleSheet("font-weight: bold;")
-        heading_row.addWidget(self.filter_count)
-        heading_row.addStretch()
+        self.filter_count.setWordWrap(True)
+        toolbar_layout.addWidget(self.filter_count, 0, 0, 1, 3)
+
         self.chk_autoscroll = QCheckBox("Autoscroll to latest Event")
         self.chk_autoscroll.setObjectName("autoscrollToggle")
         self.chk_autoscroll.setToolTip(
             "Follow the most recently added or Status-updated Event in the review table."
         )
         self.chk_autoscroll.setChecked(True)
-        heading_row.addWidget(self.chk_autoscroll)
-        filters_layout.addLayout(heading_row)
 
-        checkbox_row = QHBoxLayout()
-        self.chk_race_start = QCheckBox("Race start")
-        self.chk_marker = QCheckBox("Replay markers")
-        self.chk_player_incident = QCheckBox("Player incident count")
-        self.chk_spin = QCheckBox("Spin")
-        self.chk_offtrack = QCheckBox("Off-track")
-        self.chk_nearmiss = QCheckBox("Near-miss candidate")
-        self.filter_checkboxes = {
-            "race_start": self.chk_race_start,
-            "replay_marker": self.chk_marker,
-            "player_incident": self.chk_player_incident,
-            "spin": self.chk_spin,
-            "offtrack": self.chk_offtrack,
-            "near_miss": self.chk_nearmiss,
-        }
-        for checkbox in self.filter_checkboxes.values():
-            checkbox_row.addWidget(checkbox)
-        checkbox_row.addStretch()
-        filters_layout.addLayout(checkbox_row)
+        self.hide_excluded_toggle = QCheckBox("Hide excluded")
+        self.hide_excluded_toggle.setObjectName("hideExcludedToggle")
+        self.hide_excluded_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.hide_excluded_toggle.setToolTip("Hide Events that are not included.")
+        self.hide_excluded_toggle.toggled.connect(self._on_hide_excluded_toggled)
+        toolbar_layout.addWidget(
+            self.hide_excluded_toggle, 0, 3, 1, 1, Qt.AlignmentFlag.AlignRight
+        )
+
+        self.event_types_toggle = QToolButton()
+        self.event_types_toggle.setObjectName("eventTypesToggle")
+        self.event_types_toggle.setText("Event types")
+        self.event_types_toggle.setAccessibleName("Event types drawer")
+        self.event_types_toggle.setCheckable(True)
+        self.event_types_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.event_types_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.event_types_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.event_types_toggle.toggled.connect(self._on_event_types_toggled)
+        toolbar_layout.addWidget(self.event_types_toggle, 1, 0)
+
+        self.drivers_toggle = QToolButton()
+        self.drivers_toggle.setObjectName("driversToggle")
+        self.drivers_toggle.setText("Drivers (0 of 0 included)")
+        self.drivers_toggle.setAccessibleName("Drivers to include drawer")
+        self.drivers_toggle.setCheckable(True)
+        self.drivers_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.drivers_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.drivers_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.drivers_toggle.toggled.connect(self._on_drivers_toggled)
+        toolbar_layout.addWidget(self.drivers_toggle, 1, 1, 1, 3)
+        toolbar_layout.setColumnStretch(3, 1)
+        layout.addWidget(toolbar)
+
+        self.event_types_panel = QWidget()
+        self.event_types_panel.setObjectName("eventTypesPanel")
+        event_types_layout = QVBoxLayout(self.event_types_panel)
+        event_types_layout.setContentsMargins(0, 0, 0, 0)
+
+        filters_box = QGroupBox("Review filters — included Event types")
+        filters_box.setObjectName("reviewFilters")
+        filters_layout = QVBoxLayout(filters_box)
+        filters_layout.addWidget(self.chk_autoscroll)
+        checkbox_grid = QGridLayout()
+        checkbox_grid.setHorizontalSpacing(12)
+        self.filter_checkboxes = {}
+        for index, (key, label) in enumerate(event_type_options()):
+            checkbox = QCheckBox(label)
+            checkbox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self.filter_checkboxes[key] = checkbox
+            row, column = divmod(index, 3)
+            checkbox_grid.addWidget(checkbox, row, column)
+        checkbox_grid.setColumnStretch(3, 1)
+        # Stable attribute names keep the existing filter behaviour readable;
+        # the mapping itself is the authoritative set of options.
+        self.chk_race_start = self.filter_checkboxes.get("race_start")
+        self.chk_marker = self.filter_checkboxes.get("replay_marker")
+        self.chk_player_incident = self.filter_checkboxes.get("player_incident")
+        self.chk_spin = self.filter_checkboxes.get("spin")
+        self.chk_offtrack = self.filter_checkboxes.get("offtrack")
+        self.chk_nearmiss = self.filter_checkboxes.get("near_miss")
+        filters_layout.addLayout(checkbox_grid)
 
         filter_note = QLabel(
             "Applies to Events already in the review table · changes Include, "
@@ -667,7 +720,19 @@ class MainWindow(QMainWindow):
         )
         filter_note.setWordWrap(True)
         filters_layout.addWidget(filter_note)
-        layout.addWidget(filters_box)
+        event_types_layout.addWidget(filters_box)
+        self.event_types_panel.setVisible(False)
+        layout.addWidget(self.event_types_panel)
+
+        self.drivers_panel = QWidget()
+        self.drivers_panel.setObjectName("driversPanel")
+        drivers_layout = QVBoxLayout(self.drivers_panel)
+        drivers_layout.setContentsMargins(0, 0, 0, 0)
+        drivers_empty = QLabel("Driver information loads with the replay.")
+        drivers_empty.setWordWrap(True)
+        drivers_layout.addWidget(drivers_empty)
+        self.drivers_panel.setVisible(False)
+        layout.addWidget(self.drivers_panel)
 
         drivers_box = QGroupBox("Drivers to include")
         drivers_box.setObjectName("driverInventory")
@@ -972,12 +1037,46 @@ class MainWindow(QMainWindow):
         )
         self._save_advanced_view_state()
 
+    @staticmethod
+    def _set_drawer(toggle: QToolButton, panel: QWidget, expanded: bool) -> None:
+        """Open or collapse one review drawer without changing its label."""
+
+        toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        panel.setVisible(expanded)
+
+    def _on_event_types_toggled(self, expanded: bool) -> None:
+        self._set_drawer(self.event_types_toggle, self.event_types_panel, expanded)
+        self._save_drawer_view_state()
+
+    def _on_drivers_toggled(self, expanded: bool) -> None:
+        self._set_drawer(self.drivers_toggle, self.drivers_panel, expanded)
+        self._update_drivers_button()
+        self._save_drawer_view_state()
+
+    def _on_hide_excluded_toggled(self, _checked: bool) -> None:
+        self._save_drawer_view_state()
+
+    def _update_drivers_button(self) -> None:
+        """Show how many replay drivers are currently included."""
+
+        included = sum(
+            1 for is_included in self.driver_inventory.values() if is_included
+        )
+        self.drivers_toggle.setText(
+            f"Drivers ({included} of {len(self.driver_inventory)} included)"
+        )
+
     def _apply_settings(self, settings: AppSettings) -> None:
         self._loading_settings = True
         try:
             self._current_settings = settings
             self.candidate_advanced_toggle.setChecked(settings.candidate_advanced_expanded)
             self.overlay_advanced_toggle.setChecked(settings.overlay_advanced_expanded)
+            self.event_types_toggle.setChecked(settings.event_types_expanded)
+            self.drivers_toggle.setChecked(settings.drivers_expanded)
+            self.hide_excluded_toggle.setChecked(settings.hide_excluded)
             self.pre.setValue(settings.pre_roll)
             self.post.setValue(settings.post_roll)
             self.output.setText(settings.output_dir)
@@ -1015,26 +1114,25 @@ class MainWindow(QMainWindow):
             self.overlay_height.setValue(settings.overlay_height)
             self.overlay_fps.setValue(settings.overlay_fps)
             filters = settings.filters
-            self.chk_race_start.setChecked(filters.get("race_start", True))
-            self.chk_marker.setChecked(filters.get("replay_marker", True))
-            self.chk_player_incident.setChecked(filters.get("player_incident", True))
-            self.chk_spin.setChecked(filters.get("spin", True))
-            self.chk_offtrack.setChecked(filters.get("offtrack", True))
-            self.chk_nearmiss.setChecked(filters.get("near_miss", False))
+            defaults = default_event_type_filters()
+            for key, _label in event_type_options():
+                checkbox = self.filter_checkboxes.get(key)
+                if checkbox is not None:
+                    checkbox.setChecked(filters.get(key, defaults[key]))
             self.chk_autoscroll.setChecked(settings.autoscroll_enabled)
+            self._update_drivers_button()
             thresholds = settings.candidate_thresholds
-            self.threshold_player_incident.setValue(
-                thresholds.get("player_incident", DEFAULT_CANDIDATE_THRESHOLDS["player_incident"])
-            )  # type: ignore[arg-type]
-            self.threshold_offtrack.setValue(
-                thresholds.get("offtrack", DEFAULT_CANDIDATE_THRESHOLDS["offtrack"])
-            )  # type: ignore[arg-type]
-            self.threshold_spin.setValue(
-                thresholds.get("spin", DEFAULT_CANDIDATE_THRESHOLDS["spin"])
-            )  # type: ignore[arg-type]
-            self.threshold_nearmiss.setValue(
-                thresholds.get("near_miss", DEFAULT_CANDIDATE_THRESHOLDS["near_miss"])
-            )  # type: ignore[arg-type]
+            threshold_widgets = {
+                "player_incident": self.threshold_player_incident,
+                "offtrack": self.threshold_offtrack,
+                "spin": self.threshold_spin,
+                "near_miss": self.threshold_nearmiss,
+            }
+            for key, widget in threshold_widgets.items():
+                if key in DEFAULT_CANDIDATE_THRESHOLDS:
+                    widget.setValue(
+                        thresholds.get(key, DEFAULT_CANDIDATE_THRESHOLDS[key])
+                    )  # type: ignore[arg-type]
             self._scan_sessions_mode = settings.scan_sessions_mode
             self._scan_session_nums = list(settings.scan_session_nums)
             self._rebuild_session_checkboxes()
@@ -1075,18 +1173,19 @@ class MainWindow(QMainWindow):
             overlay_height=self.overlay_height.value(),
             overlay_fps=self.overlay_fps.value(),
             filters={
-                "race_start": self.chk_race_start.isChecked(),
-                "replay_marker": self.chk_marker.isChecked(),
-                "player_incident": self.chk_player_incident.isChecked(),
-                "spin": self.chk_spin.isChecked(),
-                "offtrack": self.chk_offtrack.isChecked(),
-                "near_miss": self.chk_nearmiss.isChecked(),
+                key: self.filter_checkboxes[key].isChecked()
+                for key, _label in event_type_options()
+                if key in self.filter_checkboxes
             },
             candidate_thresholds={
-                "player_incident": self.threshold_player_incident.value(),
-                "offtrack": self.threshold_offtrack.value(),
-                "spin": self.threshold_spin.value(),
-                "near_miss": self.threshold_nearmiss.value(),
+                key: widget.value()
+                for key, widget in {
+                    "player_incident": self.threshold_player_incident,
+                    "offtrack": self.threshold_offtrack,
+                    "spin": self.threshold_spin,
+                    "near_miss": self.threshold_nearmiss,
+                }.items()
+                if key in DEFAULT_CANDIDATE_THRESHOLDS
             },
             scan_sessions_mode=self._scan_sessions_mode,
             scan_session_nums=sorted(self._selected_scan_session_nums()),
@@ -1110,6 +1209,23 @@ class MainWindow(QMainWindow):
             self._current_settings,
             candidate_advanced_expanded=self.candidate_advanced_toggle.isChecked(),
             overlay_advanced_expanded=self.overlay_advanced_toggle.isChecked(),
+        )
+        self._persist_settings(settings, announce=False)
+
+    def _save_drawer_view_state(self) -> None:
+        """Persist review-toolbar view state, including during a Recording run.
+
+        These controls only choose what the reviewer sees; they must not carry
+        locked ordinary settings into a mid-run save.
+        """
+
+        if self._loading_settings:
+            return
+        settings = replace(
+            self._current_settings,
+            event_types_expanded=self.event_types_toggle.isChecked(),
+            drivers_expanded=self.drivers_toggle.isChecked(),
+            hide_excluded=self.hide_excluded_toggle.isChecked(),
         )
         self._persist_settings(settings, announce=False)
 
@@ -1723,7 +1839,8 @@ class MainWindow(QMainWindow):
 
     def _enabled_for(self, event: Incident) -> bool:
         key = self._filter_key(event)
-        return self.filter_checkboxes[key].isChecked()
+        checkbox = self.filter_checkboxes.get(key)
+        return checkbox.isChecked() if checkbox is not None else True
 
     def _apply_review_filter(self, key: str) -> None:
         """Re-decide Include on existing Events of one Review filter type.
@@ -2262,6 +2379,7 @@ class MainWindow(QMainWindow):
 
     def _update_controls(self) -> None:
         self._update_filter_count()
+        self._update_drivers_button()
         busy = self._activity is not None
         recording = self._activity == "record"
         has_included_events = any(event.include for event in self.incidents)

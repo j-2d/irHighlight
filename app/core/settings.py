@@ -36,6 +36,48 @@ DEFAULT_CANDIDATE_THRESHOLDS: dict[str, float | int] = {
     "near_miss": 0.00035,
 }
 
+# Labels for the Candidate kinds that discovery can produce. The keys are the
+# same short keys as the thresholds above, so a kind removed from discovery
+# cannot leave a stale Event type option in the review drawer.
+CANDIDATE_KIND_LABELS: dict[str, str] = {
+    "player_incident": "Player incident count",
+    "spin": "Spin",
+    "offtrack": "Off-track",
+    "near_miss": "Near-miss candidate",
+}
+
+_NON_CANDIDATE_EVENT_TYPES: tuple[tuple[str, str], ...] = (
+    ("race_start", "Race start"),
+    ("replay_marker", "Replay markers"),
+)
+
+
+def event_type_options() -> tuple[tuple[str, str], ...]:
+    """Return the Event type filters in their review-toolbar order.
+
+    Candidate options follow ``DEFAULT_CANDIDATE_THRESHOLDS``, the same source
+    list the detector uses, so removing a Candidate kind removes its filter.
+    """
+
+    keys = set(DEFAULT_CANDIDATE_THRESHOLDS)
+    candidates = [
+        (key, label) for key, label in CANDIDATE_KIND_LABELS.items() if key in keys
+    ]
+    candidates.extend(
+        (key, key.replace("_", " ").title())
+        for key in DEFAULT_CANDIDATE_THRESHOLDS
+        if key not in CANDIDATE_KIND_LABELS
+    )
+    return _NON_CANDIDATE_EVENT_TYPES + tuple(candidates)
+
+
+def default_event_type_filters() -> dict[str, bool]:
+    """Defaults for each Event type option; only Near-miss starts disabled."""
+
+    return {
+        key: key != "near_miss" for key, _label in event_type_options()
+    }
+
 CANDIDATE_THRESHOLD_LIMITS: dict[str, tuple[float | int, float | int]] = {
     "player_incident": (1, 50),
     "offtrack": (1, 20),
@@ -146,14 +188,7 @@ class AppSettings:
     overlay_height: int = 0
     overlay_fps: int = 0
 
-    filters: dict[str, bool] = field(default_factory=lambda: {
-        "race_start": True,
-        "replay_marker": True,
-        "player_incident": True,
-        "spin": True,
-        "offtrack": True,
-        "near_miss": False,
-    })
+    filters: dict[str, bool] = field(default_factory=default_event_type_filters)
     # Session scope for Replay marker scans and optional Candidate scans.
     # "current" selects the current Replay Session; "all" selects all;
     # "custom" restores scan_session_nums against currently available sessions.
