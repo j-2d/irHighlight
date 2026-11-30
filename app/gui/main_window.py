@@ -964,7 +964,7 @@ class MainWindow(QMainWindow):
                 thresholds.get("spin", DEFAULT_CANDIDATE_THRESHOLDS["spin"])
             )  # type: ignore[arg-type]
             self.threshold_crash.setValue(
-                thresholds.get("crash", DEFAULT_CANDIDATE_THRESHOLDS["crash"])
+                thresholds.get("crash", 3.0)
             )  # type: ignore[arg-type]
             self.threshold_nearmiss.setValue(
                 thresholds.get("near_miss", DEFAULT_CANDIDATE_THRESHOLDS["near_miss"])

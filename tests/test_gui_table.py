@@ -184,7 +184,6 @@ class EventTableTests(unittest.TestCase):
             "player_incident": ("threshold_player_incident", 2),
             "offtrack": ("threshold_offtrack", 3),
             "spin": ("threshold_spin", 2.25),
-            "crash": ("threshold_crash", 5.5),
             "near_miss": ("threshold_nearmiss", 0.0002),
         }
 
@@ -1138,7 +1137,10 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(before, store.path.read_text(encoding="utf-8"))
         loaded = store.load()
         self.assertEqual("Seeded", loaded.event_name)
-        self.assertEqual(seeded_thresholds, loaded.candidate_thresholds)
+        # The legacy crash key in the old file is ignored on load.
+        expected = seeded_thresholds.copy()
+        del expected["crash"]
+        self.assertEqual(expected, loaded.candidate_thresholds)
 
     def test_ui_edit_preserves_settings_with_no_ui_control(self):
         self.window._apply_settings(AppSettings(
