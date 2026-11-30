@@ -94,6 +94,11 @@ def main() -> None:
     app.processEvents()
     app.processEvents()  # let the native layout and fonts settle
 
+    # Candidate thresholds live inside the collapsed Advanced Options strip;
+    # expand it so the demo shows the live limits instead of just the summary.
+    window.candidate_advanced_toggle.setChecked(True)
+    app.processEvents()
+
     pixmap = find_target(window, args).grab()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if not pixmap.save(str(args.out), "PNG"):
