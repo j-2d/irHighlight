@@ -307,6 +307,12 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
         self.assertEqual("Player incident count", self.window.chk_player_incident.text())
 
+    def test_hide_excluded_control_describes_the_visibility_contract(self):
+        hide = self.window.findChild(QCheckBox, "hideExcludedToggle")
+        self.assertEqual("Hide excluded", hide.text())
+        self.assertIn("without changing Include", hide.toolTip())
+        self.assertNotIn("not included", hide.toolTip().casefold())
+
     def test_removed_possible_crash_controls_are_absent(self):
         window = self.window
         # The deleted controls leave no Python-facing object names behind.

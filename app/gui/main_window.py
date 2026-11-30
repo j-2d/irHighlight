@@ -729,7 +729,10 @@ class MainWindow(QMainWindow):
         self.hide_excluded_toggle = QCheckBox("Hide excluded")
         self.hide_excluded_toggle.setObjectName("hideExcludedToggle")
         self.hide_excluded_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.hide_excluded_toggle.setToolTip("Hide Events that are not included.")
+        self.hide_excluded_toggle.setToolTip(
+            "Hide excluded Events without changing Include. "
+            "Turn it off to list them again."
+        )
         self.hide_excluded_toggle.toggled.connect(self._on_hide_excluded_toggled)
         toolbar_layout.addWidget(
             self.hide_excluded_toggle, 0, 3, 1, 1, Qt.AlignmentFlag.AlignRight
