@@ -10,7 +10,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QAccessible, QColor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -2793,7 +2794,13 @@ class EventTableTests(unittest.TestCase):
     def test_layout_is_composed_for_large_window_and_usable_when_narrow(self):
         window = self.window
         self.assertIsNone(window.findChild(QTabWidget))
-        self.assertIsNone(window.findChild(QScrollArea))
+        self.assertEqual(
+            [],
+            [
+                scroll for scroll in window.findChildren(QScrollArea)
+                if scroll.objectName() != "driversScrollArea"
+            ],
+        )
         note = window.findChild(QLabel, "nativeOnlyNote")
         for width, height in ((1600, 1000), (1240, 860)):
             with self.subTest(size=f"{width}x{height}"):
@@ -2830,7 +2837,13 @@ class EventTableTests(unittest.TestCase):
     def test_layout_constraints_keep_table_log_and_native_note_intact(self):
         window = self.window
         self.assertIsNone(window.findChild(QTabWidget))
-        self.assertIsNone(window.findChild(QScrollArea))
+        self.assertEqual(
+            [],
+            [
+                scroll for scroll in window.findChildren(QScrollArea)
+                if scroll.objectName() != "driversScrollArea"
+            ],
+        )
         grid_host = window.findChild(QWidget, "settingsGrid")
         self.assertEqual(2, grid_host.layout().columnCount())
         self.assertEqual(220, window.table.minimumHeight())
@@ -3061,6 +3074,129 @@ class DriverInventoryTests(unittest.TestCase):
         window._preflight_checked({"connected": True, "replay_loaded": True})
         self.assertFalse(empty.isHidden())
         self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
+
+    def test_drivers_drawer_hosts_bounded_scrollable_controls(self):
+        window = self.window
+        panel = window.findChild(QWidget, "driversPanel")
+        inventory = window.findChild(QGroupBox, "driverInventory")
+        search = window.findChild(QLineEdit, "driversSearch")
+        all_button = window.findChild(QPushButton, "driversSelectAll")
+        none_button = window.findChild(QPushButton, "driversSelectNone")
+        count = window.findChild(QLabel, "driversCount")
+        scroll = window.findChild(QScrollArea, "driversScrollArea")
+        empty = window.findChild(QLabel, "driversEmpty")
+        for widget in (inventory, search, all_button, none_button, count, scroll, empty):
+            self.assertIsNotNone(widget)
+
+        descendants = panel.findChildren(QWidget)
+        for widget in (inventory, search, all_button, none_button, count, scroll, empty):
+            self.assertIn(widget, descendants)
+        self.assertNotIn(
+            inventory,
+            window.findChild(QWidget, "eventTypesPanel").findChildren(QWidget),
+        )
+
+        self.assertIn("No replay drivers", empty.text())
+        self.assertFalse(empty.isHidden())
+        self.assertTrue(scroll.widgetResizable())
+        self.assertGreater(scroll.maximumHeight(), 0)
+        self.assertLessEqual(scroll.maximumHeight(), 280)
+        self.assertEqual(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded, scroll.verticalScrollBarPolicy()
+        )
+        self.assertEqual(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff, scroll.horizontalScrollBarPolicy()
+        )
+        for widget in (search, all_button, none_button):
+            self.assertNotEqual(Qt.FocusPolicy.NoFocus, widget.focusPolicy())
+
+    def test_search_narrows_options_while_bulk_actions_and_count_use_full_list(self):
+        type(self)._FakeSDK.values["DriverInfo"]["Drivers"] = [
+            {"CarIdx": index, "UserName": f"Driver {index:02d}"}
+            for index in range(40)
+        ]
+        window = self.window
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        window.findChild(QToolButton, "driversToggle").click()
+        window.resize(1240, 860)
+        window.show()
+        self.app.processEvents()
+        self.app.processEvents()
+
+        options = window.findChildren(QCheckBox, "driverOption")
+        scroll = window.findChild(QScrollArea, "driversScrollArea")
+        count = window.findChild(QLabel, "driversCount")
+        toggle = window.findChild(QToolButton, "driversToggle")
+        self.assertEqual(40, len(options))
+        self.assertLessEqual(scroll.height(), scroll.maximumHeight())
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        self.assertGreaterEqual(window.table.height(), 220)
+        self.assertEqual("40 of 40 included", count.text())
+        self.assertEqual("Drivers (40 of 40 included)", toggle.text())
+
+        search = window.findChild(QLineEdit, "driversSearch")
+        search.setText("driver 07")
+        self.assertEqual(
+            ["Driver 07"], [box.text() for box in options if box.isVisible()]
+        )
+        self.assertEqual("40 of 40 included", count.text())
+
+        window.findChild(QPushButton, "driversSelectNone").click()
+        self.assertFalse(any(box.isChecked() for box in options))
+        self.assertEqual("0 of 40 included", count.text())
+        self.assertEqual("Drivers (0 of 40 included)", toggle.text())
+        self.assertEqual(
+            list(range(40)),
+            [
+                entry["car_idx"]
+                for entry in window.settings_store.load().excluded_drivers
+            ],
+        )
+
+        window.findChild(QPushButton, "driversSelectAll").click()
+        self.assertTrue(all(box.isChecked() for box in options))
+        self.assertEqual("40 of 40 included", count.text())
+        self.assertEqual([], window.settings_store.load().excluded_drivers)
+
+    def test_options_expose_accessible_names_and_checked_state_and_lock_on_record(self):
+        window = self.window
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        toggle = window.findChild(QToolButton, "driversToggle")
+        toggle.click()
+        options = {
+            box.accessibleName(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertEqual(["Alice", "Bob", "Carol"], sorted(options))
+        for name, box in options.items():
+            self.assertEqual(name, box.text())
+            interface = QAccessible.queryAccessibleInterface(box)
+            self.assertEqual(name, interface.text(QAccessible.Text.Name))
+            self.assertTrue(interface.state().checkable)
+            self.assertTrue(bool(interface.state().checked))
+
+        options["Bob"].setChecked(False)
+        interface = QAccessible.queryAccessibleInterface(options["Bob"])
+        self.assertFalse(bool(interface.state().checked))
+        self.assertEqual("Drivers (2 of 3 included)", toggle.text())
+        self.assertEqual(
+            [{"car_idx": 3, "driver_name": "Bob"}],
+            window.settings_store.load().excluded_drivers,
+        )
+
+        controls = (
+            window.findChild(QLineEdit, "driversSearch"),
+            window.findChild(QPushButton, "driversSelectAll"),
+            window.findChild(QPushButton, "driversSelectNone"),
+            *options.values(),
+        )
+        window._begin_activity("record")
+        try:
+            self.assertTrue(all(not control.isEnabled() for control in controls))
+            self.assertTrue(toggle.isEnabled())
+        finally:
+            window._finish_activity("record")
+        self.assertTrue(all(control.isEnabled() for control in controls))
 
 
 if __name__ == "__main__":
