@@ -408,12 +408,13 @@ class EventTableTests(unittest.TestCase):
         window = self.window
         toolbar = window.findChild(QWidget, "reviewToolbar")
         count = window.findChild(QLabel, "filterCount")
+        autoscroll = window.findChild(QCheckBox, "autoscrollToggle")
         controls = (
             window.findChild(QToolButton, "eventTypesToggle"),
             window.findChild(QToolButton, "driversToggle"),
             window.findChild(QCheckBox, "hideExcludedToggle"),
         )
-        for control in controls:
+        for control in (*controls, autoscroll):
             self.assertNotEqual(Qt.FocusPolicy.NoFocus, control.focusPolicy())
             self.assertTrue(control.isEnabled())
 
@@ -425,7 +426,7 @@ class EventTableTests(unittest.TestCase):
                 self.app.processEvents()
 
                 self.assertLessEqual(toolbar.minimumSizeHint().width(), toolbar.width())
-                for control in (*controls, count):
+                for control in (*controls, autoscroll, count):
                     self.assertFalse(control.isHidden())
                     self.assertGreater(control.width(), 0)
                     self.assertGreater(control.height(), 0)
@@ -1464,16 +1465,27 @@ class EventTableTests(unittest.TestCase):
         finally:
             self.window._finish_activity("record")
 
-    def test_autoscroll_control_sits_with_review_controls_and_starts_enabled(self):
-        checkbox = self._autoscroll_checkbox(self.window)
+    def test_autoscroll_control_is_visible_in_toolbar_with_drawer_collapsed(self):
+        window = self.window
+        checkbox = self._autoscroll_checkbox(window)
         self.assertTrue(checkbox.isChecked())
+        self.assertEqual("Autoscroll to latest Event", checkbox.text())
+        self.assertEqual("autoscrollToggle", checkbox.objectName())
 
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        panel = window.findChild(QWidget, "eventTypesPanel")
+        self.assertIn(checkbox, toolbar.findChildren(QCheckBox))
         review_groups = [
-            group for group in self.window.findChildren(QGroupBox)
+            group for group in window.findChildren(QGroupBox)
             if group.objectName() == "reviewFilters"
         ]
         self.assertEqual(1, len(review_groups))
-        self.assertIn(checkbox, review_groups[0].findChildren(QCheckBox))
+        self.assertNotIn(checkbox, review_groups[0].findChildren(QCheckBox))
+
+        window.show()
+        self.app.processEvents()
+        self.assertTrue(panel.isHidden())
+        self.assertTrue(checkbox.isVisible())
 
     def test_enabled_autoscroll_follows_addition_and_status_change(self):
         scroll = self._show_scrollable_table()
@@ -3662,6 +3674,40 @@ class DriverInclusionTests(unittest.TestCase):
         self.assertFalse(multi.include)
         self.assertTrue(race_start.include)
         self.assertEqual("1 of 2 Events included", fresh.filter_count.text())
+
+    def test_preflight_refresh_re_decides_include_on_existing_events(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+        ]))
+        window = self._make_window()
+        report = self._report()
+        window._preflight_checked(report)
+        event = EventTableTests._marker(
+            frame=600, time=10.0, session_num=2,
+            car_idx=3, driver_name="Bob", driver_names=["Bob"],
+        )
+        window._add_event(event)
+        self.assertFalse(event.include)
+        row = window._row_by_event_id[event.event_id]
+        self.assertFalse(window.table.cellWidget(row, 0).isChecked())
+        self.assertEqual("0 of 1 Events included", window.filter_count.text())
+
+        # Reconnecting to the same replay keeps the saved exclusion on Include.
+        window._preflight_checked(report)
+        self.assertFalse(event.include)
+        row = window._row_by_event_id[event.event_id]
+        self.assertFalse(window.table.cellWidget(row, 0).isChecked())
+
+        # A different replay reuses car index 3 for a different reported name,
+        # so the saved exclusion no longer applies to this existing Event.
+        type(self)._FakeSDK.values["DriverInfo"]["Drivers"] = [
+            {"CarIdx": 3, "DisplayName": "Dave"},
+        ]
+        window._preflight_checked(report)
+        self.assertTrue(event.include)
+        row = window._row_by_event_id[event.event_id]
+        self.assertTrue(window.table.cellWidget(row, 0).isChecked())
+        self.assertEqual("1 of 1 Events included", window.filter_count.text())
 
     def test_toggling_one_driver_keeps_saved_exclusions_absent_from_replay(self):
         SettingsStore().save(AppSettings(excluded_drivers=[

@@ -717,14 +717,17 @@ class MainWindow(QMainWindow):
         self.filter_count.setObjectName("filterCount")
         self.filter_count.setStyleSheet("font-weight: bold;")
         self.filter_count.setWordWrap(True)
-        toolbar_layout.addWidget(self.filter_count, 0, 0, 1, 3)
+        toolbar_layout.addWidget(self.filter_count, 0, 0, 1, 2)
 
+        # Autoscroll is a review-table control, not an Event type filter: it
+        # stays visible while both drawers are collapsed.
         self.chk_autoscroll = QCheckBox("Autoscroll to latest Event")
         self.chk_autoscroll.setObjectName("autoscrollToggle")
         self.chk_autoscroll.setToolTip(
             "Follow the most recently added or Status-updated Event in the review table."
         )
         self.chk_autoscroll.setChecked(True)
+        toolbar_layout.addWidget(self.chk_autoscroll, 0, 2)
 
         self.hide_excluded_toggle = QCheckBox("Hide excluded")
         self.hide_excluded_toggle.setObjectName("hideExcludedToggle")
@@ -774,7 +777,6 @@ class MainWindow(QMainWindow):
         filters_box = QGroupBox("Review filters — included Event types")
         filters_box.setObjectName("reviewFilters")
         filters_layout = QVBoxLayout(filters_box)
-        filters_layout.addWidget(self.chk_autoscroll)
         checkbox_grid = QGridLayout()
         checkbox_grid.setHorizontalSpacing(12)
         self.filter_checkboxes = {}
@@ -1792,7 +1794,9 @@ class MainWindow(QMainWindow):
         )
         self._refresh_driver_inventory(names)
         self._rebuild_event_table()
-        self._update_controls()
+        # A refreshed inventory can change an existing Event's driver identity,
+        # so re-decide Include before refreshing visibility and the count.
+        self._reapply_driver_filter()
 
     def _preflight_error(self, message: str) -> None:
         self._iracing_ready = False
@@ -2024,34 +2028,34 @@ class MainWindow(QMainWindow):
         keys = self._event_driver_keys(event)
         return not keys or any(self.driver_inventory.get(key, True) for key in keys)
 
-    def _reapply_driver_filter(self) -> None:
-        """Re-decide Include on existing Events without rescanning the replay."""
+    def _reapply_inclusion(self, key: str | None = None) -> None:
+        """Re-decide Include on existing Events, optionally one Event type.
+
+        Only ``include`` and its row emphasis change: identity, Drivers edits
+        and every run-owned field stay as they were. Later Events inherit the
+        current filter and driver selection through ``_included_event``.
+        """
 
         for event in self.incidents:
+            if key is not None and self._filter_key(event) != key:
+                continue
             included = self._included_event(event)
             event.include = included
             self._set_event_checkbox(event, included)
             self._apply_row_emphasis(event, included)
         self._update_controls()
 
-    def _apply_review_filter(self, key: str) -> None:
-        """Re-decide Include on existing Events of one Review filter type.
+    def _reapply_driver_filter(self) -> None:
+        """Re-decide Include on existing Events without rescanning the replay."""
 
-        Only ``include`` changes: the row, its identity, its Drivers edit and
-        every run-owned field stay exactly as they were. Later matching Events
-        inherit the current filter and driver selection through
-        ``_included_event``.
-        """
+        self._reapply_inclusion()
+
+    def _apply_review_filter(self, key: str) -> None:
+        """Re-decide Include on existing Events of one Review filter type."""
 
         if self._loading_settings:
             return
-        for event in self.incidents:
-            if self._filter_key(event) == key:
-                included = self._included_event(event)
-                event.include = included
-                self._set_event_checkbox(event, included)
-                self._apply_row_emphasis(event, included)
-        self._update_controls()
+        self._reapply_inclusion(key)
 
     def _on_event_include_changed(self, event: Incident, checked: bool) -> None:
         """One row's Include edit updates its emphasis, visibility, count and Record."""
