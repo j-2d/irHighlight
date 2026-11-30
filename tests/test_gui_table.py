@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -40,7 +41,8 @@ from app.core.replay_marker_scan import (
     STOP_LIMIT_REACHED,
     ReplayMarkerScanResult,
 )
-from app.core.settings import AppSettings
+from app.core.sdk_client import IRacingGateway
+from app.core.settings import AppSettings, SettingsStore
 from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
 
@@ -377,7 +379,7 @@ class EventTableTests(unittest.TestCase):
         self.assertIs(notes[0].parent(), filters)
         self.assertFalse(notes[0].isHidden())
 
-        labels = [checkbox.text() for checkbox in event_panel.findChildren(QCheckBox)]
+        labels = [checkbox.text() for checkbox in window.filter_checkboxes.values()]
         self.assertEqual(
             [
                 "Race start", "Replay markers", "Player incident count",
@@ -484,7 +486,7 @@ class EventTableTests(unittest.TestCase):
                 "Race start", "Replay markers", "Player incident count",
                 "Spin", "Off-track", "Near-miss candidate",
             ],
-            [checkbox.text() for checkbox in panel.findChildren(QCheckBox)],
+            [checkbox.text() for checkbox in window.filter_checkboxes.values()],
         )
         self.assertEqual(
             {key for key, _label in settings_module.event_type_options()},
@@ -502,10 +504,7 @@ class EventTableTests(unittest.TestCase):
                 reopened = MainWindow()
             self.addCleanup(reopened.deleteLater)
             self.addCleanup(reopened.close)
-            labels = [
-                checkbox.text()
-                for checkbox in reopened.findChild(QWidget, "eventTypesPanel").findChildren(QCheckBox)
-            ]
+            labels = [checkbox.text() for checkbox in reopened.filter_checkboxes.values()]
             self.assertNotIn("Spin", labels)
             self.assertNotIn("spin", reopened.filter_checkboxes)
             self.assertNotIn("spin", reopened._settings_from_ui().filters)
@@ -1185,6 +1184,20 @@ class EventTableTests(unittest.TestCase):
             ),
         )
 
+    @staticmethod
+    def _autoscroll_checkbox(window):
+        """Find the labelled autoscroll control through the GUI seam."""
+
+        matches = [
+            checkbox for checkbox in window.findChildren(QCheckBox)
+            if "autoscroll" in checkbox.text().casefold()
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                f"expected one labelled autoscroll control, found {len(matches)}"
+            )
+        return matches[0]
+
     def test_autoscroll_new_replay_marker_at_start_of_sorted_table(self):
         scroll = self._show_scrollable_table()
         scroll.setValue(scroll.maximum())
@@ -1316,6 +1329,61 @@ class EventTableTests(unittest.TestCase):
             recorder.event_done.emit(updated)
             self.assertTrue(self._event_row_is_visible(updated))
             self.assertFalse(self._event_row_is_visible(added))
+        finally:
+            self.window._finish_activity("record")
+
+    def test_disabling_autoscroll_leaves_scroll_position_on_addition_and_status_change(self):
+        scroll = self._show_scrollable_table()
+        self._autoscroll_checkbox(self.window).setChecked(False)
+        events = list(self.window.incidents)
+        updated = events[7]
+        scroll.setValue(scroll.maximum() // 2)
+        position = scroll.value()
+
+        added = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="No follow")
+        self.window._add_event(added)
+        self.assertEqual(position, scroll.value())
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertEqual(position, scroll.value())
+        finally:
+            self.window._finish_activity("record")
+
+    def test_autoscroll_control_sits_with_review_controls_and_starts_enabled(self):
+        checkbox = self._autoscroll_checkbox(self.window)
+        self.assertTrue(checkbox.isChecked())
+
+        review_groups = [
+            group for group in self.window.findChildren(QGroupBox)
+            if group.objectName() == "reviewFilters"
+        ]
+        self.assertEqual(1, len(review_groups))
+        self.assertIn(checkbox, review_groups[0].findChildren(QCheckBox))
+
+    def test_enabled_autoscroll_follows_addition_and_status_change(self):
+        scroll = self._show_scrollable_table()
+        self._autoscroll_checkbox(self.window).setChecked(True)
+        scroll.setValue(scroll.maximum())
+
+        added = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Follow add")
+        self.window._add_event(added)
+        self.assertTrue(self._event_row_is_visible(added))
+
+        updated = self.window.incidents[1]
+        scroll.setValue(scroll.maximum())
+        self.assertFalse(self._event_row_is_visible(updated))
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertTrue(self._event_row_is_visible(updated))
         finally:
             self.window._finish_activity("record")
 
@@ -1461,6 +1529,23 @@ class EventTableTests(unittest.TestCase):
         self.assertFalse(loaded.filters["replay_marker"])
         # An explicit save would announce itself in the log; autosave does not.
         self.assertNotIn("Settings saved to", self.window.log.toPlainText())
+
+    def test_autoscroll_preference_round_trips_and_defaults_to_enabled(self):
+        checkbox = self._autoscroll_checkbox(self.window)
+        self.assertTrue(checkbox.isChecked())
+        self.assertTrue(self.window.settings_store.load().autoscroll_enabled)
+
+        checkbox.setChecked(False)
+        self.assertFalse(self.window.settings_store.load().autoscroll_enabled)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+        self.assertFalse(self._autoscroll_checkbox(reopened).isChecked())
+
+        self._autoscroll_checkbox(reopened).setChecked(True)
+        self.assertTrue(self.window.settings_store.load().autoscroll_enabled)
 
     def test_no_save_settings_control_is_present(self):
         buttons = self.window.findChildren(QPushButton)
@@ -2784,6 +2869,185 @@ class EventTableTests(unittest.TestCase):
                 self.assertLess(root_widgets.index(before), root_widgets.index(after))
         self.assertIs(window.progress.parent(), strip)
         self.assertIs(window.log.parent(), strip)
+
+
+class DriverInventoryTests(unittest.TestCase):
+    """Offscreen GUI tests for the replay's driver inventory (ticket #57)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    class _FakeSDK:
+        """The existing fake SDK gateway: DriverInfo comes from iRacing's SDK."""
+
+        latest = None
+
+        def __init__(self):
+            type(self).latest = self
+            self.is_connected = True
+
+        def startup(self):
+            return True
+
+        def shutdown(self):
+            return None
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+    def setUp(self):
+        type(self)._FakeSDK.values = {
+            "ReplayFrameNum": 120,
+            "ReplayFrameNumEnd": 480,
+            "ReplaySessionNum": 2,
+            "DriverInfo": {
+                "Drivers": [
+                    {"CarIdx": 0, "UserName": "Alice"},
+                    {"CarIdx": 3, "DisplayName": "Bob"},
+                    {"CarIdx": 7, "UserName": "Carol"},
+                ]
+            },
+        }
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        appdata_patch = patch.dict(os.environ, {"APPDATA": self._tmp.name})
+        appdata_patch.start()
+        self.addCleanup(appdata_patch.stop)
+        gateway = IRacingGateway(
+            sdk_factory=self._FakeSDK, irsdk_module=SimpleNamespace()
+        )
+        gateway_patch = patch.object(
+            main_window_module, "IRacingGateway", return_value=gateway
+        )
+        gateway_patch.start()
+        self.addCleanup(gateway_patch.stop)
+        self.window = self._make_window()
+
+    def _make_window(self):
+        """Construct a window without starting preflight (settings already seeded)."""
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        return window
+
+    def test_replay_loaded_before_any_scan_lists_every_reported_driver_included(self):
+        self.window._preflight_checked({"connected": True, "replay_loaded": True})
+
+        options = self.window.findChildren(QCheckBox, "driverOption")
+        self.assertEqual(["Alice", "Bob", "Carol"], [box.text() for box in options])
+        self.assertTrue(all(box.isChecked() for box in options))
+        self.assertTrue(self.window.findChild(QLabel, "driversEmpty").isHidden())
+
+    def test_saved_exclusion_applies_only_to_the_same_car_index_and_name(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+            # Same car index 7, different reported name: must not exclude Carol.
+            {"car_idx": 7, "driver_name": "Someone else"},
+        ]))
+        window = self._make_window()
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+
+        options = {
+            box.text(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertFalse(options["Bob"].isChecked())
+        self.assertTrue(options["Alice"].isChecked())
+        self.assertTrue(options["Carol"].isChecked())
+
+    def test_refresh_keeps_exclusions_and_drops_stale_car_index_names(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+        ]))
+        window = self._make_window()
+        report = {"connected": True, "replay_loaded": True}
+
+        window._preflight_checked(report)
+        window._preflight_checked(report)  # reconnect to the same replay
+        options = {
+            box.text(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertFalse(options["Bob"].isChecked())
+
+        # Another replay reuses car index 3 for a different driver and moves Bob.
+        type(self)._FakeSDK.values["DriverInfo"]["Drivers"] = [
+            {"CarIdx": 0, "UserName": "Alice"},
+            {"CarIdx": 3, "DisplayName": "Dave"},
+            {"CarIdx": 5, "UserName": "Bob"},
+            {"CarIdx": 9, "UserName": "Eve"},
+        ]
+        window._preflight_checked(report)
+        options = {
+            box.text(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertEqual(
+            ["Alice", "Bob", "Dave", "Eve"],
+            sorted(options),
+        )
+        self.assertTrue(all(box.isChecked() for box in options.values()))
+
+    def test_saved_settings_are_authoritative_after_a_later_refresh(self):
+        store = SettingsStore()
+        store.save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+        ]))
+        window = self._make_window()
+        report = {"connected": True, "replay_loaded": True}
+
+        window._preflight_checked(report)
+        self.assertFalse(next(
+            box for box in window.findChildren(QCheckBox, "driverOption")
+            if box.text() == "Bob"
+        ).isChecked())
+
+        store.save(AppSettings(excluded_drivers=[]))
+        window._apply_settings(store.load())
+        window._preflight_checked(report)
+        self.assertTrue(next(
+            box for box in window.findChildren(QCheckBox, "driverOption")
+            if box.text() == "Bob"
+        ).isChecked())
+
+    def test_discovering_events_never_adds_drivers_to_the_inventory(self):
+        window = self.window
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        before = [
+            box.text() for box in window.findChildren(QCheckBox, "driverOption")
+        ]
+
+        window._add_event(EventTableTests._marker(
+            car_idx=99, driver_name="Zed", driver_names=["Zed"]
+        ))
+        window._add_event(EventTableTests._marker(
+            car_idx=7, car_idx_b=55, driver_name="Carol",
+            driver_names=["Carol", "Unknown driver"],
+        ))
+
+        self.assertEqual(before, [
+            box.text() for box in window.findChildren(QCheckBox, "driverOption")
+        ])
+
+    def test_empty_state_shown_without_replay_or_driver_information(self):
+        window = self.window
+        empty = window.findChild(QLabel, "driversEmpty")
+        self.assertIsNotNone(empty)
+        self.assertFalse(empty.isHidden())
+        self.assertIn("No replay drivers", empty.text())
+        self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
+
+        window._preflight_checked({"connected": True, "replay_loaded": False})
+        self.assertFalse(empty.isHidden())
+        self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
+
+        type(self)._FakeSDK.values.pop("DriverInfo")
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        self.assertFalse(empty.isHidden())
+        self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
 
 
 if __name__ == "__main__":
