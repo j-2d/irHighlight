@@ -398,7 +398,8 @@ class MainWindow(QMainWindow):
         self.native_only_note.setWordWrap(True)
         self.native_only_note.setToolTip(
             "Native-only mode (diagnostic): with Overlays unchecked, a run produces "
-            "Native clips and a Combined video, with no Final video."
+            "Native clips and a Combined video, with no Final video. "
+            "The real-time B-roll pass is skipped."
         )
         self.event_name = QLineEdit()
         self.event_name.setPlaceholderText("Defaults to the detected track name")
@@ -444,7 +445,9 @@ class MainWindow(QMainWindow):
 
         self.broll_enabled.setToolTip(
             "Records a separate replay pass in real time before the selected Events; "
-            "the pass adds the configured B-roll length (plus file flush time) to the run."
+            "the pass adds the configured B-roll length (plus file flush time) to the run. "
+            "Skipped in Native-only mode (no Final video); "
+            "the saved setting is kept for overlay runs."
         )
         self.broll_camera_group.setToolTip("Camera group used for the B-roll pass (leader camera).")
         self.broll_camera_index.setToolTip(
@@ -825,12 +828,13 @@ class MainWindow(QMainWindow):
             self.auto_camera,
             self.race_start_enabled,
             self.race_start_auto_detect,
-            self.overlay_enabled,
             self.broll_enabled,
             self.leaderboard_enabled,
             *self.filter_checkboxes.values(),
         ):
             checkbox.toggled.connect(self._queue_save_settings)
+        # B-roll depends on Overlays; refresh its enabled state as well as saving.
+        self.overlay_enabled.toggled.connect(self._on_overlay_enabled_toggled)
         for combo in (self.camera_group_combo, self.race_start_camera_combo):
             combo.currentIndexChanged.connect(self._queue_save_settings)
             combo.activated.connect(self._queue_save_settings)
@@ -1062,6 +1066,10 @@ class MainWindow(QMainWindow):
         if self._loading_settings or self._activity == "record":
             return
         self._save_settings(announce=False)
+
+    def _on_overlay_enabled_toggled(self, *_args) -> None:
+        self._queue_save_settings()
+        self._update_controls()
 
     def _log(self, message: str) -> None:
         self.log.append(message)
@@ -2186,6 +2194,10 @@ class MainWindow(QMainWindow):
         # the run are locked out and restored when the run finishes.
         for control in self._settings_controls:
             control.setEnabled(not recording)
+        # B-roll only feeds the Final video's intro. Native-only runs skip that
+        # pass, but the saved preference stays intact for later overlay runs.
+        # Checked last so the Recording run lock still wins.
+        self.broll_enabled.setEnabled(not recording and self.overlay_enabled.isChecked())
         # Quick-select buttons only make sense when sessions are available.
         has_sessions = bool(self._session_options)
         self.sessions_current_btn.setEnabled(has_sessions and not recording)

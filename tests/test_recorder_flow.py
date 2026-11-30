@@ -372,6 +372,55 @@ class NativeRecorderTests(RecorderTestCase):
             self.assertIsNone(manifest["final_output"])
             self.assertEqual([str(path) for path in recorder._clips], manifest["clips"])
 
+    def test_native_only_skips_broll_even_when_the_saved_preference_is_on(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+            output = root / "output"
+            gateway = FakeGateway(video_dir=video_dir)
+            recorder = NativeRecorder(
+                [make_incident(600), make_incident(1200)], 0.0, 0.0, str(output),
+                video_dir=str(video_dir), settle_seconds=0.0,
+                gateway_factory=lambda: gateway,
+                broll_enabled=True, broll_seconds=1.0,
+            )
+            recorder._run_ffmpeg = fake_combine_ffmpeg
+            statuses = []
+            done = []
+            errors = []
+            recorder.status.connect(statuses.append)
+            recorder.done.connect(done.append)
+            recorder.error.connect(errors.append)
+
+            recorder.run()
+
+            # Only the two Event clips capture; no real-time B-roll pass runs.
+            self.assertEqual(2, gateway.start_calls)
+            self.assertEqual([], list(output.glob("broll_*.mp4")))
+            self.assertIsNone(recorder.broll_path)
+            self.assertTrue(recorder.broll_enabled)
+            self.assertTrue(any(
+                "B-roll skipped: Native-only mode produces no Final video" in line
+                for line in statuses
+            ), statuses)
+            self.assertEqual([], errors)
+            combined = output / f"highlights_{recorder._run_timestamp}.mp4"
+            self.assertEqual([str(combined)], done)
+            self.assertTrue(combined.is_file())
+            self.assertEqual(2, len(recorder._clips))
+            self.assertTrue(all(path.is_file() for path in recorder._clips))
+            manifest = json.loads((output / "highlight_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("native_only", manifest["output_mode"])
+            self.assertEqual("success", manifest["run_status"])
+            self.assertEqual({
+                "native_clips": "success",
+                "combined_video": "success",
+                "presentation": "skipped",
+            }, manifest["stages"])
+            self.assertEqual(str(combined), manifest["combined_output"])
+            self.assertIsNone(manifest["final_output"])
+            self.assertIsNone(manifest["broll_clip"])
+
     def test_selected_events_are_recorded_in_replay_order(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1602,7 +1651,7 @@ class OverlayRecorderTests(RecorderTestCase):
             recorder = NativeRecorder(
                 [], 0.0, 0.0, str(root / "output"), video_dir=str(video_dir),
                 settle_seconds=0.0, gateway_factory=lambda: gateway,
-                broll_enabled=True, broll_seconds=1.0,
+                broll_enabled=True, broll_seconds=1.0, overlay_enabled=True,
             )
             statuses = []
             recorder.status.connect(statuses.append)
@@ -1629,7 +1678,7 @@ class OverlayRecorderTests(RecorderTestCase):
             recorder = NativeRecorder(
                 [], 0.0, 0.0, str(root / "output"), video_dir=str(video_dir),
                 settle_seconds=0.0, gateway_factory=lambda: gateway,
-                broll_enabled=True, broll_seconds=1.0,
+                broll_enabled=True, broll_seconds=1.0, overlay_enabled=True,
             )
             statuses = []
             recorder.status.connect(statuses.append)
