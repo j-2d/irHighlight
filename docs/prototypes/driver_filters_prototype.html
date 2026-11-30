@@ -1,0 +1,499 @@
+<!doctype html>
+<!--
+  PROTOTYPE — throwaway. Question: "What should driver filters + a hide/show
+  non-included Events button look like above the existing review table?"
+  Three structurally different variants of the same review screen, switchable
+  with ?variant=A|B|C and the floating bottom bar. No persistence; state is
+  in memory only. Default matches README: every Event stays visible, excluded
+  ones dimmed; hiding them is opt-in.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Driver filters prototype</title>
+<style>
+  :root {
+    --bg: #171b22;
+    --panel: #202733;
+    --panel-2: #252e3c;
+    --border: #3b4656;
+    --text: #e7eaf0;
+    --muted: #9aa4b2;
+    --accent: #315f9d;
+    --accent-soft: #243041;
+    --ok: #98c379;
+    --warn: #e5c07b;
+    --bad: #e06c75;
+    --info: #61afef;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px 18px 96px;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.4 "Segoe UI", Arial, sans-serif;
+  }
+  .app { max-width: 1180px; margin: 0 auto; }
+  .titlebar { display: flex; align-items: baseline; gap: 12px; margin-bottom: 14px; }
+  .titlebar h1 { font-size: 22px; margin: 0; }
+  .titlebar .conn { color: var(--ok); font-weight: 600; }
+  .titlebar .proto { color: var(--warn); font-size: 12px; border: 1px solid var(--warn); border-radius: 999px; padding: 2px 8px; }
+
+  fieldset.group {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin: 0 0 12px;
+    padding: 12px 14px 14px;
+    background: var(--panel);
+  }
+  legend { font-weight: 600; padding: 0 6px; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .row.tight { gap: 6px; }
+  .grow { flex: 1 1 auto; }
+  .muted { color: var(--muted); }
+  .count { font-weight: 700; white-space: nowrap; }
+
+  button, .chip {
+    font: inherit;
+    color: var(--text);
+    background: var(--accent-soft);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    cursor: pointer;
+  }
+  button:hover, .chip:hover { border-color: var(--info); }
+  button.on, .chip.on { background: var(--accent); border-color: var(--info); }
+  button.small { padding: 3px 8px; font-size: 12px; }
+  button:focus-visible, .chip:focus-visible, input:focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+
+  input[type="search"] {
+    font: inherit;
+    color: var(--text);
+    background: #1b222d;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 6px 8px;
+    min-width: 170px;
+  }
+
+  .sources { display: flex; flex-wrap: wrap; gap: 10px 14px; }
+  .sources label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+
+  /* Variant A — horizontally scrolling driver chips */
+  .chipstrip {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 4px 2px 8px;
+    scrollbar-color: var(--border) transparent;
+  }
+  .chipstrip .chip { flex: 0 0 auto; }
+
+  /* Variant B — two columns with a bounded driver list */
+  .cols { display: grid; grid-template-columns: minmax(230px, 0.8fr) minmax(320px, 1.2fr); gap: 18px; }
+  .driverlist {
+    max-height: 168px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #1b222d;
+    padding: 4px;
+  }
+  .driverlist label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 6px;
+    border-radius: 4px;
+  }
+  .driverlist label:hover { background: var(--panel-2); }
+  .empty { color: var(--muted); padding: 10px; font-style: italic; }
+
+  /* Variant C — compact toolbar with overlays */
+  .toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; margin-bottom: 10px;
+  }
+  .drawer {
+    position: absolute; z-index: 5;
+    background: var(--panel-2); border: 1px solid var(--info);
+    border-radius: 8px; padding: 12px; box-shadow: 0 12px 28px #0008;
+    width: min(430px, 90vw); max-height: 320px; overflow-y: auto;
+  }
+  .drawer[hidden] { display: none; }
+  .drawerhost { position: relative; }
+
+  /* Review table */
+  .tablewrap { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { background: #2a3442; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+  tr.excluded td:not(:first-child) { opacity: .42; }
+  tr:last-child td { border-bottom: 0; }
+  td.evidence { white-space: normal; width: 100%; }
+  .sev-High { color: var(--bad); } .sev-Medium { color: var(--warn); } .sev-Low { color: var(--info); }
+  .prov { color: var(--muted); }
+  .tablecaption { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; color: var(--muted); border-bottom: 1px solid var(--border); }
+
+  /* State surface */
+  .state {
+    margin-top: 14px; background: #141922; border: 1px dashed var(--border);
+    border-radius: 8px; padding: 10px 12px; font-family: Consolas, "Courier New", monospace;
+    font-size: 12px; color: var(--muted); white-space: pre-wrap;
+  }
+  .state b { color: var(--text); }
+
+  /* Floating switcher */
+  #switcher {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 12px;
+    background: #10141b; color: #fff; border: 1px solid var(--info);
+    border-radius: 999px; padding: 6px 14px; box-shadow: 0 8px 24px #000a;
+    z-index: 20;
+  }
+  #switcher button { background: transparent; border: 0; padding: 2px 8px; font-size: 18px; }
+  #switcher .label { min-width: 260px; text-align: center; font-weight: 600; }
+  #switcher .keys { color: var(--muted); font-size: 11px; }
+  #switcher #pick { background: var(--accent); border-color: var(--info); font-size: 12px; font-weight: 600; }
+  #pick:disabled { opacity: .6; cursor: default; }
+  .ask { color: var(--warn); margin: -4px 0 12px; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="titlebar">
+    <h1>irHighlights — review table</h1>
+    <span class="conn">● Connected to iRacing</span>
+    <span class="proto">PROTOTYPE</span>
+  </div>
+  <div class="ask">Flip between the three layouts (← → or the bottom bar), then choose the one to carry into the driver-filter spec.</div>
+  <div id="controls"></div>
+
+  <div class="tablewrap">
+    <div class="tablecaption">
+      <span id="tablecount"></span>
+      <span class="muted">Excluded Events stay visible but dimmed unless “Hide excluded” is on.</span>
+    </div>
+    <table>
+      <thead><tr>
+        <th>Include</th><th>Frame</th><th>Replay time</th><th>Drivers</th>
+        <th>Type</th><th>Provenance</th><th>Severity</th><th>Evidence</th><th>Status</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+
+  <div class="state" id="state"></div>
+</div>
+
+<div id="switcher">
+  <button id="prev" aria-label="Previous variant">←</button>
+  <div class="label" id="switcherLabel"></div>
+  <button id="next" aria-label="Next variant">→</button>
+  <span class="keys">← → keys</span>
+  <button id="pick">Use this in the spec</button>
+</div>
+
+<script>
+const PRODUCTION = false; // set true to hide the switcher if this file is ever copied into a build
+const VARIANTS = [
+  { key: 'A', name: 'Inline chip strip' },
+  { key: 'B', name: 'Two-column filter panel' },
+  { key: 'C', name: 'Toolbar + drawer' },
+];
+
+const SOURCES = [
+  ['race_start', 'Race start'],
+  ['replay_marker', 'Replay markers'],
+  ['player_incident', 'Player incident count'],
+  ['spin', 'Spin'],
+  ['crash', 'Possible crash'],
+  ['offtrack', 'Off-track'],
+  ['near_miss', 'Near-miss candidate'],
+];
+
+const DRIVERS = [
+  'James Trousdale', 'Andrew Clark', 'Bradley Burns', 'Charlie Cox',
+  'Daniel Moore', 'Ethan Hall', 'Fiona Reed', 'George King',
+  'Hannah Lee', 'Isaac Moore', 'Jack Wilson', 'Karen Baker',
+  'Liam Scott', 'Mia Adams', 'Noah Turner', 'Olivia Davis',
+  'Peter Evans', 'Quinn Miller', 'Rachel Young', 'Sam Wright',
+  'Tina Harris', 'Uma Patel', 'Victor Nash', 'Wendy Green',
+];
+
+const EVENTS = [
+  { frame: 1200, time: 'S2 • 20.00s', drivers: [], source: 'race_start', kind: 'Race start', prov: 'Race start', sev: '—', evidence: 'wide opening view' },
+  { frame: 48000, time: 'S2 • 125.81s', drivers: ['James Trousdale'], source: 'replay_marker', kind: 'Replay incident marker', prov: 'Replay marker', sev: '—', evidence: 'iRacing replay marker' },
+  { frame: 48120, time: 'S2 • 126.10s', drivers: ['James Trousdale'], source: 'player_incident', kind: 'Player incident count', prov: 'Candidate', sev: 'High', evidence: 'incident count 0 → 1' },
+  { frame: 48180, time: 'S2 • 126.28s', drivers: ['James Trousdale'], source: 'crash', kind: 'Possible crash', prov: 'Candidate', sev: 'High', evidence: 'acceleration spike (3.4 g)' },
+  { frame: 48240, time: 'S2 • 126.45s', drivers: ['James Trousdale'], source: 'spin', kind: 'Spin', prov: 'Candidate', sev: 'Medium', evidence: 'yaw rate 1.42 rad/s' },
+  { frame: 48310, time: 'S2 • 126.64s', drivers: ['Andrew Clark', 'James Trousdale'], source: 'offtrack', kind: 'Off-track', prov: 'Candidate', sev: 'Low', evidence: 'two cars left racing surface' },
+  { frame: 48400, time: 'S2 • 126.88s', drivers: ['Bradley Burns'], source: 'offtrack', kind: 'Off-track', prov: 'Candidate', sev: 'Low', evidence: 'car left racing surface' },
+  { frame: 48560, time: 'S2 • 127.23s', drivers: ['Bradley Burns', 'Charlie Cox'], source: 'near_miss', kind: 'Near-miss candidate', prov: 'Candidate', sev: 'Low', evidence: 'small longitudinal gap' },
+  { frame: 48620, time: 'S2 • 127.40s', drivers: ['Charlie Cox'], source: 'spin', kind: 'Spin', prov: 'Candidate', sev: 'Medium', evidence: 'yaw rate 1.31 rad/s' },
+  { frame: 48700, time: 'S2 • 127.63s', drivers: ['Fiona Reed'], source: 'replay_marker', kind: 'Replay incident marker', prov: 'Replay marker', sev: '—', evidence: 'iRacing replay marker' },
+  { frame: 48780, time: 'S2 • 127.86s', drivers: ['George King', 'Hannah Lee'], source: 'near_miss', kind: 'Near-miss candidate', prov: 'Candidate', sev: 'Low', evidence: 'small longitudinal gap' },
+  { frame: 48850, time: 'S2 • 128.08s', drivers: ['Isaac Moore'], source: 'player_incident', kind: 'Player incident count', prov: 'Candidate', sev: 'High', evidence: 'incident count 0 → 2' },
+];
+
+const state = {
+  variant: 'A',
+  sources: new Set(SOURCES.map(([key]) => key)),
+  drivers: new Set(DRIVERS),
+  hideExcluded: false,
+  query: '',
+};
+
+function included(ev) {
+  const sourceOn = state.sources.has(ev.source);
+  const driverOn = ev.drivers.length === 0 || ev.drivers.some(name => state.drivers.has(name));
+  return sourceOn && driverOn; // multi-driver Events use ANY selected driver
+}
+function visibleEvents() { return EVENTS.filter(ev => !state.hideExcluded || included(ev)); }
+function sourceLabel(key) { return (SOURCES.find(([k]) => k === key) || [key, key])[1]; }
+function esc(value) { return String(value).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function hideToggle() {
+  return `<button class="small ${state.hideExcluded ? 'on' : ''}" data-action="hide" aria-pressed="${state.hideExcluded}">${state.hideExcluded ? 'Show excluded' : 'Hide excluded'}</button>`;
+}
+function countLine() {
+  const inc = EVENTS.filter(included).length;
+  return `<span class="count">${inc} of ${EVENTS.length} Events included</span>`;
+}
+function sourceChecks(idPrefix) {
+  return `<div class="sources">${SOURCES.map(([key, label]) => `
+    <label><input type="checkbox" data-source="${key}" id="${idPrefix}-${key}" ${state.sources.has(key) ? 'checked' : ''}> ${esc(label)}</label>`).join('')}</div>`;
+}
+function driverChips() {
+  return `<div class="chipstrip">${DRIVERS.map(name => `
+    <button class="chip ${state.drivers.has(name) ? 'on' : ''}" data-driver="${esc(name)}" aria-pressed="${state.drivers.has(name)}">${esc(name)}</button>`).join('')}</div>`;
+}
+function driverList(filtered) {
+  if (!filtered.length) return `<div class="empty">No drivers match “${esc(state.query)}”.</div>`;
+  return filtered.map(name => `
+    <label><input type="checkbox" data-driver="${esc(name)}" ${state.drivers.has(name) ? 'checked' : ''}> ${esc(name)}</label>`).join('');
+}
+function filteredDrivers() {
+  const q = state.query.trim().toLowerCase();
+  return DRIVERS.filter(name => !q || name.toLowerCase().includes(q));
+}
+
+function renderA() {
+  return `
+  <fieldset class="group">
+    <legend>Review filters — included Event types</legend>
+    <div class="row"><div class="grow">${countLine()}</div>${hideToggle()}</div>
+    <div style="height:8px"></div>
+    ${sourceChecks('a')}
+    <div style="height:10px"></div>
+    <div class="row"><span class="muted"><b>Drivers to include</b> (any selected driver keeps a multi-driver Event)</span>
+      <span class="grow"></span>
+      <button class="small" data-action="all">All drivers</button>
+      <button class="small" data-action="none">No drivers</button>
+    </div>
+    ${driverChips()}
+    <div class="note">Default matches the README: no filter hides a row. “Hide excluded” is opt-in. The horizontal strip shows how a large driver list behaves inline.</div>
+    <div class="note">Source list reflects current main; #46 removes “Possible crash”.</div>
+  </fieldset>`;
+}
+
+function renderB() {
+  const filtered = filteredDrivers();
+  return `
+  <fieldset class="group">
+    <legend>Review filters</legend>
+    <div class="cols">
+      <div>
+        <div class="row"><div class="grow">${countLine()}</div>${hideToggle()}</div>
+        <div style="height:8px"></div>
+        <div class="muted"><b>Event types</b></div>
+        ${sourceChecks('b')}
+        <div class="note">Retroactive: toggling an Event type changes Include on existing Events, not discovery.</div>
+      </div>
+      <div>
+        <div class="row"><span class="muted"><b>Drivers to include</b></span><span class="grow"></span>
+          <button class="small" data-action="all">All</button>
+          <button class="small" data-action="none">None</button>
+        </div>
+        <div class="row tight" style="margin:6px 0">
+          <input type="search" id="driverSearch" placeholder="Search drivers" value="${esc(state.query)}" aria-label="Search drivers">
+          <span class="muted">${filtered.length}/${DRIVERS.length} shown</span>
+        </div>
+        <div class="driverlist">${driverList(filtered)}</div>
+        <div class="note">Multi-driver Events are included if at least one listed driver is selected.</div>
+      </div>
+    </div>
+    <div class="note">Default matches the README: no filter hides a row. “Hide excluded” is opt-in.</div>
+  </fieldset>`;
+}
+
+function renderC() {
+  const filtered = filteredDrivers();
+  const typesOpen = state.drawer === 'types';
+  const driversOpen = state.drawer === 'drivers';
+  const inc = EVENTS.filter(included).length;
+  return `
+  <div class="drawerhost">
+    <div class="toolbar">
+      <span class="count">${inc} of ${EVENTS.length} included</span>
+      <button class="small ${typesOpen ? 'on' : ''}" data-action="drawer-types" aria-expanded="${typesOpen}">Event types ▾</button>
+      <button class="small ${driversOpen ? 'on' : ''}" data-action="drawer-drivers" aria-expanded="${driversOpen}">Drivers (${state.drivers.size}/${DRIVERS.length}) ▾</button>
+      <span class="grow"></span>
+      ${hideToggle()}
+    </div>
+    <div class="drawer" id="drawer" ${state.drawer ? '' : 'hidden'}>
+      ${typesOpen ? `
+        <div class="row"><b>Event types</b><span class="grow"></span><button class="small" data-action="drawer-close">Close ✕</button></div>
+        ${sourceChecks('c')}
+        <div class="note">Retroactive Include changes; discovery is unchanged.</div>
+      ` : ''}
+      ${driversOpen ? `
+        <div class="row"><b>Drivers to include</b><span class="grow"></span>
+          <button class="small" data-action="all">All</button>
+          <button class="small" data-action="none">None</button>
+          <button class="small" data-action="drawer-close">Close ✕</button>
+        </div>
+        <div class="row tight" style="margin:6px 0">
+          <input type="search" id="driverSearch" placeholder="Search drivers" value="${esc(state.query)}" aria-label="Search drivers">
+          <span class="muted">${filtered.length}/${DRIVERS.length} shown</span>
+        </div>
+        <div class="driverlist">${driverList(filtered)}</div>
+        <div class="note">Any selected driver keeps a multi-driver Event visible/included.</div>
+      ` : ''}
+    </div>
+  </div>
+  <div class="note" style="margin-top:0">Default matches the README: no filter hides a row. The table keeps the available space; filters open only on demand.</div>`;
+}
+
+function renderRows() {
+  const rows = visibleEvents();
+  document.getElementById('tablecount').textContent = `${rows.length} of ${EVENTS.length} Events shown`;
+  document.getElementById('rows').innerHTML = rows.map(ev => {
+    const inc = included(ev);
+    return `<tr class="${inc ? '' : 'excluded'}">
+      <td><input type="checkbox" ${inc ? 'checked' : ''} disabled aria-label="Include ${esc(ev.kind)}"></td>
+      <td>${ev.frame.toLocaleString()}</td>
+      <td>${esc(ev.time)}</td>
+      <td>${ev.drivers.length ? esc(ev.drivers.join(', ')) : '—'}</td>
+      <td>${esc(ev.kind)}</td>
+      <td class="prov">${esc(ev.prov)}</td>
+      <td class="sev-${esc(ev.sev)}">${esc(ev.sev)}</td>
+      <td class="evidence">${esc(ev.evidence)}</td>
+      <td>Pending</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderState() {
+  const inc = EVENTS.filter(included).length;
+  const shown = visibleEvents().length;
+  const src = [...state.sources].join(', ') || '(none)';
+  const drv = state.drivers.size === DRIVERS.length ? `all ${DRIVERS.length}` : `${state.drivers.size}/${DRIVERS.length}: ${[...state.drivers].join(', ')}`;
+  document.getElementById('state').innerHTML =
+    `<b>variant</b> ${state.variant} — ${VARIANTS.find(v => v.key === state.variant).name}\n` +
+    `<b>hideExcluded</b> ${state.hideExcluded}   <b>included</b> ${inc}/${EVENTS.length}   <b>shown</b> ${shown}/${EVENTS.length}\n` +
+    `<b>sources</b> ${esc(src)}\n` +
+    `<b>drivers</b> ${esc(drv)}\n` +
+    `<b>rule</b> included = source checked AND (no drivers OR any listed driver selected)`;
+}
+
+function render() {
+  const host = document.getElementById('controls');
+  host.innerHTML = state.variant === 'A' ? renderA() : state.variant === 'B' ? renderB() : renderC();
+  renderRows();
+  renderState();
+  const current = VARIANTS.find(v => v.key === state.variant);
+  document.getElementById('switcherLabel').textContent = `${current.key} (${current.name})`;
+  document.getElementById('switcher').style.display = PRODUCTION ? 'none' : 'flex';
+}
+
+function setVariant(key) {
+  state.variant = key;
+  state.drawer = null;
+  try {
+    const url = new URL(location.href);
+    url.searchParams.set('variant', key);
+    history.replaceState(null, '', url);
+  } catch (_) { /* sandboxed renderers may block history changes */ }
+  render();
+}
+
+document.addEventListener('click', event => {
+  const source = event.target.closest('[data-source]');
+  if (source) {
+    const key = source.dataset.source;
+    if (source.checked) state.sources.add(key); else state.sources.delete(key);
+    render(); return;
+  }
+  const chip = event.target.closest('[data-driver]');
+  if (chip && chip.tagName === 'BUTTON') {
+    const name = chip.dataset.driver;
+    if (state.drivers.has(name)) state.drivers.delete(name); else state.drivers.add(name);
+    render(); return;
+  }
+  const action = event.target.closest('[data-action]');
+  if (!action) return;
+  switch (action.dataset.action) {
+    case 'hide': state.hideExcluded = !state.hideExcluded; break;
+    case 'all': DRIVERS.forEach(name => state.drivers.add(name)); break;
+    case 'none': state.drivers.clear(); break;
+    case 'drawer-types': state.drawer = state.drawer === 'types' ? null : 'types'; break;
+    case 'drawer-drivers': state.drawer = state.drawer === 'drivers' ? null : 'drivers'; break;
+    case 'drawer-close': state.drawer = null; break;
+  }
+  render();
+});
+
+document.addEventListener('change', event => {
+  const box = event.target.closest('input[data-driver]:not([type="button"])');
+  if (!box) return;
+  const name = box.dataset.driver;
+  if (box.checked) state.drivers.add(name); else state.drivers.delete(name);
+  render();
+});
+
+document.addEventListener('input', event => {
+  if (event.target.id !== 'driverSearch') return;
+  state.query = event.target.value;
+  const pos = event.target.selectionStart;
+  render();
+  const next = document.getElementById('driverSearch');
+  if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+});
+
+document.getElementById('prev').addEventListener('click', () => {
+  const i = VARIANTS.findIndex(v => v.key === state.variant);
+  setVariant(VARIANTS[(i - 1 + VARIANTS.length) % VARIANTS.length].key);
+});
+document.getElementById('next').addEventListener('click', () => {
+  const i = VARIANTS.findIndex(v => v.key === state.variant);
+  setVariant(VARIANTS[(i + 1) % VARIANTS.length].key);
+});
+document.addEventListener('keydown', event => {
+  if (event.target.matches('input, textarea, [contenteditable]')) return;
+  if (event.key === 'ArrowLeft') { event.preventDefault(); document.getElementById('prev').click(); }
+  if (event.key === 'ArrowRight') { event.preventDefault(); document.getElementById('next').click(); }
+});
+
+document.getElementById('pick').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  const variant = state.variant;
+  const name = VARIANTS.find(v => v.key === variant).name;
+  button.disabled = true;
+  button.textContent = 'Selected';
+  if (typeof openchamber !== 'undefined' && typeof openchamber.submit === 'function') {
+    await openchamber.submit({ variant, name }, `Use variant ${variant} — ${name}`);
+  }
+});
+
+const initial = new URL(location.href).searchParams.get('variant');
+state.variant = VARIANTS.some(v => v.key === initial) ? initial : 'A';
+render();
+</script>
+</body>
+</html>
