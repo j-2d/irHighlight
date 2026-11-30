@@ -117,12 +117,6 @@ class IncidentDetector:
                 self._add(s, "Spin", "Medium", f"High yaw rate ({s.yaw_rate:.2f} rad/s)",
                           s.player_car_idx, cooldown=12.0)
 
-            # Hard longitudinal/lateral acceleration is a possible crash Candidate, not proof.
-            peak_g = max(abs(s.lat_accel), abs(s.long_accel)) / 9.80665
-            if s.speed_mps > 8.0 and peak_g >= self.thresholds["crash"]:
-                self._add(s, "Possible crash", "High", f"Acceleration spike ({peak_g:.1f} g)",
-                          s.player_car_idx, cooldown=8.0)
-
             # Close longitudinal lap-distance gaps are only a proximity Candidate.
             # No lateral separation is available here, so avoid claiming a confirmed near miss.
             pct = s.car_lap_dist_pct
