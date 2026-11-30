@@ -189,7 +189,7 @@ class SettingsStoreTests(unittest.TestCase):
                 ],
                 "hide_excluded": True,
                 "event_types_expanded": True,
-                "drivers_expanded": False,
+                "drivers_expanded": True,
             }), encoding="utf-8")
             store = SettingsStore(path)
             loaded = store.load()
@@ -201,7 +201,7 @@ class SettingsStoreTests(unittest.TestCase):
             self.assertEqual(expected_exclusions, loaded.excluded_drivers)
             self.assertTrue(loaded.hide_excluded)
             self.assertTrue(loaded.event_types_expanded)
-            self.assertFalse(loaded.drivers_expanded)
+            self.assertTrue(loaded.drivers_expanded)
             self.assertEqual(3.5, loaded.pre_roll)
             self.assertFalse(loaded.filters["spin"])
 
@@ -211,7 +211,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(expected_exclusions, saved["excluded_drivers"])
         self.assertTrue(saved["hide_excluded"])
         self.assertTrue(saved["event_types_expanded"])
-        self.assertFalse(saved["drivers_expanded"])
+        self.assertTrue(saved["drivers_expanded"])
         self.assertNotIn("included_drivers", saved)
         self.assertEqual(3.5, saved["pre_roll"])
         self.assertFalse(saved["filters"]["spin"])
