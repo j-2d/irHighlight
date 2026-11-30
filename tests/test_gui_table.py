@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core import settings as settings_module
 from app.core.detector import SURFACE_OFF_TRACK, SURFACE_ON_TRACK
 from app.core.event_identity import make_event_id
 from app.core.models import Incident, TelemetrySample
@@ -325,33 +326,47 @@ class EventTableTests(unittest.TestCase):
             set(window._settings_from_ui().filters),
         )
 
-    def test_review_filters_group_is_docked_above_table_with_live_count(self):
+    def test_review_toolbar_hosts_live_count_and_event_types_drawer(self):
         window = self.window
-        filters = window.findChild(QGroupBox, "reviewFilters")
-        self.assertIsNotNone(filters)
-        self.assertEqual("Review filters — included Event types", filters.title())
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        self.assertIsNotNone(toolbar)
+        self.assertIsInstance(toolbar.layout(), QGridLayout)
 
-        _, root_widgets = self._root_layout_and_widgets(window)
-        # Docked directly above the review table, not inside the settings grid.
-        self.assertEqual(root_widgets.index(filters) + 1, root_widgets.index(window.table))
-        grid_host = window.findChild(QWidget, "settingsGrid")
-        self.assertNotIn(filters, grid_host.findChildren(QWidget))
-
-        # The live count is the group's visible heading row.
-        heading_row = filters.layout().itemAt(0)
-        self.assertIsInstance(heading_row, QHBoxLayout)
-        self.assertEqual("filterHeadingRow", heading_row.objectName())
-        heading_widgets = [
-            heading_row.itemAt(index).widget()
-            for index in range(heading_row.count())
-        ]
         count = window.findChild(QLabel, "filterCount")
         self.assertIsNotNone(count)
-        self.assertIs(count.parent(), filters)
-        self.assertIn(count, heading_widgets)
+        self.assertIs(count.parent(), toolbar)
         self.assertFalse(count.isHidden())
         self.assertIn("font-weight: bold", count.styleSheet())
         self.assertEqual("0 of 0 Events included", count.text())
+
+        event_toggle = window.findChild(QToolButton, "eventTypesToggle")
+        event_panel = window.findChild(QWidget, "eventTypesPanel")
+        drivers_toggle = window.findChild(QToolButton, "driversToggle")
+        drivers_panel = window.findChild(QWidget, "driversPanel")
+        hide_toggle = window.findChild(QCheckBox, "hideExcludedToggle")
+        for widget in (event_toggle, event_panel, drivers_toggle, drivers_panel, hide_toggle):
+            self.assertIsNotNone(widget)
+        self.assertIn("Event types", event_toggle.text())
+        self.assertFalse(event_toggle.isChecked())
+        self.assertEqual(Qt.ArrowType.RightArrow, event_toggle.arrowType())
+        self.assertTrue(event_panel.isHidden())
+        self.assertIn("Drivers", drivers_toggle.text())
+        self.assertIn("0 of 0 included", drivers_toggle.text())
+        self.assertEqual(Qt.ArrowType.RightArrow, drivers_toggle.arrowType())
+        self.assertTrue(drivers_panel.isHidden())
+        self.assertEqual("Hide excluded", hide_toggle.text())
+        self.assertFalse(hide_toggle.isChecked())
+
+        filters = window.findChild(QGroupBox, "reviewFilters")
+        self.assertIsNotNone(filters)
+        self.assertEqual("Review filters — included Event types", filters.title())
+        self.assertIn(filters, event_panel.findChildren(QGroupBox))
+        self.assertNotIn(filters, toolbar.findChildren(QWidget))
+        _, root_widgets = self._root_layout_and_widgets(window)
+        self.assertLess(root_widgets.index(toolbar), root_widgets.index(event_panel))
+        self.assertLess(root_widgets.index(event_panel), root_widgets.index(window.table))
+        grid_host = window.findChild(QWidget, "settingsGrid")
+        self.assertNotIn(filters, grid_host.findChildren(QWidget))
 
         note_text = (
             "Applies to Events already in the review table · changes Include, "
@@ -362,13 +377,14 @@ class EventTableTests(unittest.TestCase):
         self.assertIs(notes[0].parent(), filters)
         self.assertFalse(notes[0].isHidden())
 
-        labels = [checkbox.text() for checkbox in filters.findChildren(QCheckBox)]
-        for expected in (
-            "Race start", "Replay markers", "Player incident count", "Spin",
-            "Off-track", "Near-miss candidate",
-        ):
-            with self.subTest(label=expected):
-                self.assertIn(expected, labels)
+        labels = [checkbox.text() for checkbox in event_panel.findChildren(QCheckBox)]
+        self.assertEqual(
+            [
+                "Race start", "Replay markers", "Player incident count",
+                "Spin", "Off-track", "Near-miss candidate",
+            ],
+            labels,
+        )
         self.assertNotIn("Possible crash", labels)
 
         # No legacy Event sources wording remains anywhere visible.
@@ -378,6 +394,121 @@ class EventTableTests(unittest.TestCase):
         self.assertFalse(
             any("Event sources" in label.text() for label in window.findChildren(QLabel))
         )
+
+    def test_toolbar_wraps_without_overflow_and_controls_are_keyboard_reachable(self):
+        window = self.window
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        count = window.findChild(QLabel, "filterCount")
+        controls = (
+            window.findChild(QToolButton, "eventTypesToggle"),
+            window.findChild(QToolButton, "driversToggle"),
+            window.findChild(QCheckBox, "hideExcludedToggle"),
+        )
+        for control in controls:
+            self.assertNotEqual(Qt.FocusPolicy.NoFocus, control.focusPolicy())
+            self.assertTrue(control.isEnabled())
+
+        for width, height in ((1600, 1000), (1240, 860), (1024, 768)):
+            with self.subTest(size=f"{width}x{height}"):
+                window.resize(width, height)
+                window.show()
+                self.app.processEvents()
+                self.app.processEvents()
+
+                self.assertLessEqual(toolbar.minimumSizeHint().width(), toolbar.width())
+                for control in (*controls, count):
+                    self.assertFalse(control.isHidden())
+                    self.assertGreater(control.width(), 0)
+                    self.assertGreater(control.height(), 0)
+                    self.assertGreaterEqual(control.x(), 0)
+                    self.assertLessEqual(control.x() + control.width(), toolbar.width())
+                    self.assertGreaterEqual(control.y(), 0)
+                    self.assertLessEqual(control.y() + control.height(), toolbar.height())
+                # The count sits on its own row, so the controls wrap instead of
+                # competing for one overflowing horizontal strip.
+                self.assertLess(count.y() + count.height(), controls[0].y())
+
+    def test_toolbar_drawers_and_hide_excluded_state_round_trip(self):
+        window = self.window
+        event_toggle = window.findChild(QToolButton, "eventTypesToggle")
+        drivers_toggle = window.findChild(QToolButton, "driversToggle")
+        hide_toggle = window.findChild(QCheckBox, "hideExcludedToggle")
+
+        event_toggle.click()
+        drivers_toggle.click()
+        hide_toggle.setChecked(True)
+        loaded = window.settings_store.load()
+        self.assertTrue(loaded.event_types_expanded)
+        self.assertTrue(loaded.drivers_expanded)
+        self.assertTrue(loaded.hide_excluded)
+
+        # An ordinary autosave still carries all three view-state values.
+        window.intro_seconds.setValue(9.0)
+        loaded = window.settings_store.load()
+        self.assertEqual(9.0, loaded.intro_seconds)
+        self.assertTrue(loaded.event_types_expanded)
+        self.assertTrue(loaded.drivers_expanded)
+        self.assertTrue(loaded.hide_excluded)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.findChild(QToolButton, "eventTypesToggle").isChecked())
+        self.assertFalse(reopened.findChild(QWidget, "eventTypesPanel").isHidden())
+        self.assertTrue(reopened.findChild(QToolButton, "driversToggle").isChecked())
+        self.assertFalse(reopened.findChild(QWidget, "driversPanel").isHidden())
+        self.assertTrue(reopened.findChild(QCheckBox, "hideExcludedToggle").isChecked())
+
+        # Drawer state is view state: it persists during a Recording run without
+        # carrying a programmatic edit to a locked setting.
+        saved_pre = window.settings_store.load().pre_roll
+        window._begin_activity("record")
+        try:
+            self.assertTrue(all(toggle.isEnabled() for toggle in (event_toggle, drivers_toggle)))
+            window.pre.setValue(11.0)
+            event_toggle.click()
+            drivers_toggle.click()
+            loaded = window.settings_store.load()
+            self.assertFalse(loaded.event_types_expanded)
+            self.assertFalse(loaded.drivers_expanded)
+            self.assertEqual(saved_pre, loaded.pre_roll)
+        finally:
+            window._finish_activity("record")
+
+    def test_event_type_options_follow_the_discovery_source_list(self):
+        window = self.window
+        panel = window.findChild(QWidget, "eventTypesPanel")
+        self.assertEqual(
+            [
+                "Race start", "Replay markers", "Player incident count",
+                "Spin", "Off-track", "Near-miss candidate",
+            ],
+            [checkbox.text() for checkbox in panel.findChildren(QCheckBox)],
+        )
+        self.assertEqual(
+            {key for key, _label in settings_module.event_type_options()},
+            set(window.filter_checkboxes),
+        )
+
+        # Removing a kind from the discovery thresholds removes its filter
+        # option too; no stale checkbox is left in the drawer.
+        reduced = {
+            key: value for key, value in settings_module.DEFAULT_CANDIDATE_THRESHOLDS.items()
+            if key != "spin"
+        }
+        with patch.dict(settings_module.DEFAULT_CANDIDATE_THRESHOLDS, reduced, clear=True):
+            with patch.object(main_window_module.QTimer, "singleShot"):
+                reopened = MainWindow()
+            self.addCleanup(reopened.deleteLater)
+            self.addCleanup(reopened.close)
+            labels = [
+                checkbox.text()
+                for checkbox in reopened.findChild(QWidget, "eventTypesPanel").findChildren(QCheckBox)
+            ]
+            self.assertNotIn("Spin", labels)
+            self.assertNotIn("spin", reopened.filter_checkboxes)
+            self.assertNotIn("spin", reopened._settings_from_ui().filters)
 
     def test_excluded_rows_are_dimmed_but_still_visible(self):
         window = self.window
@@ -2636,12 +2767,17 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Review filters — included Event types", filters.title())
         count = window.findChild(QLabel, "filterCount")
         self.assertIsNotNone(count)
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        panel = window.findChild(QWidget, "eventTypesPanel")
+        self.assertIs(count.parent(), toolbar)
+        self.assertIn(filters, panel.findChildren(QGroupBox))
         _, root_widgets = self._root_layout_and_widgets(window)
         strip = window.findChild(QWidget, "statusStrip")
         for before, after in (
             (grid_host, note),
-            (note, filters),
-            (filters, window.table),
+            (note, toolbar),
+            (toolbar, panel),
+            (panel, window.table),
             (window.table, strip),
         ):
             with self.subTest(before=before.objectName(), after=after.objectName()):

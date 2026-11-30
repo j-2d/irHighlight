@@ -131,6 +131,8 @@ class DomainDocumentationTests(unittest.TestCase):
         workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
         folded = workflow.casefold()
         self.assertIn("review filters", folded)
+        self.assertIn("review toolbar", folded)
+        self.assertIn("event types drawer", folded)
         self.assertIn("include", folded)
         self.assertIn("dimmed", folded)
         self.assertIn("does not change what discovery produces", folded)
