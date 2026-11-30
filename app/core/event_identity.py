@@ -30,7 +30,6 @@ SESSION_TAPE_ID = "tape-session-" + uuid4().hex
 _CANDIDATE_KINDS = frozenset({
     "Spin",
     "Off-track",
-    "Possible crash",
     "Near-miss candidate",
     "Player incident count",
 })
