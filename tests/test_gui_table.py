@@ -4,12 +4,13 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QAccessible, QColor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core import settings as settings_module
 from app.core.detector import SURFACE_OFF_TRACK, SURFACE_ON_TRACK
 from app.core.event_identity import make_event_id
 from app.core.models import Incident, TelemetrySample
@@ -39,7 +42,8 @@ from app.core.replay_marker_scan import (
     STOP_LIMIT_REACHED,
     ReplayMarkerScanResult,
 )
-from app.core.settings import AppSettings
+from app.core.sdk_client import IRacingGateway
+from app.core.settings import AppSettings, SettingsStore
 from app.gui import main_window as main_window_module
 from app.gui.main_window import MainWindow
 
@@ -114,6 +118,28 @@ class _FakeReplayMarkerScan:
 
     def stop(self):
         self.stopped = True
+
+    def isRunning(self):
+        return False
+
+
+class _FakeRecorder:
+    """Recorder double whose event_done signal can be driven by a test."""
+
+    def __init__(self, *args, **kwargs):
+        self.status = _GuiSignal()
+        self.progress = _GuiSignal()
+        self.event_done = _GuiSignal()
+        self.error = _GuiSignal()
+        self.done = _GuiSignal()
+        self.cancelled = _GuiSignal()
+        self.finished = _GuiSignal()
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
 
     def isRunning(self):
         return False
@@ -281,6 +307,12 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
         self.assertEqual("Player incident count", self.window.chk_player_incident.text())
 
+    def test_hide_excluded_control_describes_the_visibility_contract(self):
+        hide = self.window.findChild(QCheckBox, "hideExcludedToggle")
+        self.assertEqual("Hide excluded", hide.text())
+        self.assertIn("without changing Include", hide.toolTip())
+        self.assertNotIn("not included", hide.toolTip().casefold())
+
     def test_removed_possible_crash_controls_are_absent(self):
         window = self.window
         # The deleted controls leave no Python-facing object names behind.
@@ -303,33 +335,47 @@ class EventTableTests(unittest.TestCase):
             set(window._settings_from_ui().filters),
         )
 
-    def test_review_filters_group_is_docked_above_table_with_live_count(self):
+    def test_review_toolbar_hosts_live_count_and_event_types_drawer(self):
         window = self.window
-        filters = window.findChild(QGroupBox, "reviewFilters")
-        self.assertIsNotNone(filters)
-        self.assertEqual("Review filters — included Event types", filters.title())
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        self.assertIsNotNone(toolbar)
+        self.assertIsInstance(toolbar.layout(), QGridLayout)
 
-        _, root_widgets = self._root_layout_and_widgets(window)
-        # Docked directly above the review table, not inside the settings grid.
-        self.assertEqual(root_widgets.index(filters) + 1, root_widgets.index(window.table))
-        grid_host = window.findChild(QWidget, "settingsGrid")
-        self.assertNotIn(filters, grid_host.findChildren(QWidget))
-
-        # The live count is the group's visible heading row.
-        heading_row = filters.layout().itemAt(0)
-        self.assertIsInstance(heading_row, QHBoxLayout)
-        self.assertEqual("filterHeadingRow", heading_row.objectName())
-        heading_widgets = [
-            heading_row.itemAt(index).widget()
-            for index in range(heading_row.count())
-        ]
         count = window.findChild(QLabel, "filterCount")
         self.assertIsNotNone(count)
-        self.assertIs(count.parent(), filters)
-        self.assertIn(count, heading_widgets)
+        self.assertIs(count.parent(), toolbar)
         self.assertFalse(count.isHidden())
         self.assertIn("font-weight: bold", count.styleSheet())
         self.assertEqual("0 of 0 Events included", count.text())
+
+        event_toggle = window.findChild(QToolButton, "eventTypesToggle")
+        event_panel = window.findChild(QWidget, "eventTypesPanel")
+        drivers_toggle = window.findChild(QToolButton, "driversToggle")
+        drivers_panel = window.findChild(QWidget, "driversPanel")
+        hide_toggle = window.findChild(QCheckBox, "hideExcludedToggle")
+        for widget in (event_toggle, event_panel, drivers_toggle, drivers_panel, hide_toggle):
+            self.assertIsNotNone(widget)
+        self.assertIn("Event types", event_toggle.text())
+        self.assertFalse(event_toggle.isChecked())
+        self.assertEqual(Qt.ArrowType.RightArrow, event_toggle.arrowType())
+        self.assertTrue(event_panel.isHidden())
+        self.assertIn("Drivers", drivers_toggle.text())
+        self.assertIn("0 of 0 included", drivers_toggle.text())
+        self.assertEqual(Qt.ArrowType.RightArrow, drivers_toggle.arrowType())
+        self.assertTrue(drivers_panel.isHidden())
+        self.assertEqual("Hide excluded", hide_toggle.text())
+        self.assertFalse(hide_toggle.isChecked())
+
+        filters = window.findChild(QGroupBox, "reviewFilters")
+        self.assertIsNotNone(filters)
+        self.assertEqual("Review filters — included Event types", filters.title())
+        self.assertIn(filters, event_panel.findChildren(QGroupBox))
+        self.assertNotIn(filters, toolbar.findChildren(QWidget))
+        _, root_widgets = self._root_layout_and_widgets(window)
+        self.assertLess(root_widgets.index(toolbar), root_widgets.index(event_panel))
+        self.assertLess(root_widgets.index(event_panel), root_widgets.index(window.table))
+        grid_host = window.findChild(QWidget, "settingsGrid")
+        self.assertNotIn(filters, grid_host.findChildren(QWidget))
 
         note_text = (
             "Applies to Events already in the review table · changes Include, "
@@ -340,13 +386,14 @@ class EventTableTests(unittest.TestCase):
         self.assertIs(notes[0].parent(), filters)
         self.assertFalse(notes[0].isHidden())
 
-        labels = [checkbox.text() for checkbox in filters.findChildren(QCheckBox)]
-        for expected in (
-            "Race start", "Replay markers", "Player incident count", "Spin",
-            "Off-track", "Near-miss candidate",
-        ):
-            with self.subTest(label=expected):
-                self.assertIn(expected, labels)
+        labels = [checkbox.text() for checkbox in window.filter_checkboxes.values()]
+        self.assertEqual(
+            [
+                "Race start", "Replay markers", "Player incident count",
+                "Spin", "Off-track", "Near-miss candidate",
+            ],
+            labels,
+        )
         self.assertNotIn("Possible crash", labels)
 
         # No legacy Event sources wording remains anywhere visible.
@@ -356,6 +403,119 @@ class EventTableTests(unittest.TestCase):
         self.assertFalse(
             any("Event sources" in label.text() for label in window.findChildren(QLabel))
         )
+
+    def test_toolbar_wraps_without_overflow_and_controls_are_keyboard_reachable(self):
+        window = self.window
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        count = window.findChild(QLabel, "filterCount")
+        autoscroll = window.findChild(QCheckBox, "autoscrollToggle")
+        controls = (
+            window.findChild(QToolButton, "eventTypesToggle"),
+            window.findChild(QToolButton, "driversToggle"),
+            window.findChild(QCheckBox, "hideExcludedToggle"),
+        )
+        for control in (*controls, autoscroll):
+            self.assertNotEqual(Qt.FocusPolicy.NoFocus, control.focusPolicy())
+            self.assertTrue(control.isEnabled())
+
+        for width, height in ((1600, 1000), (1240, 860), (1024, 768)):
+            with self.subTest(size=f"{width}x{height}"):
+                window.resize(width, height)
+                window.show()
+                self.app.processEvents()
+                self.app.processEvents()
+
+                self.assertLessEqual(toolbar.minimumSizeHint().width(), toolbar.width())
+                for control in (*controls, autoscroll, count):
+                    self.assertFalse(control.isHidden())
+                    self.assertGreater(control.width(), 0)
+                    self.assertGreater(control.height(), 0)
+                    self.assertGreaterEqual(control.x(), 0)
+                    self.assertLessEqual(control.x() + control.width(), toolbar.width())
+                    self.assertGreaterEqual(control.y(), 0)
+                    self.assertLessEqual(control.y() + control.height(), toolbar.height())
+                # The count sits on its own row, so the controls wrap instead of
+                # competing for one overflowing horizontal strip.
+                self.assertLess(count.y() + count.height(), controls[0].y())
+
+    def test_toolbar_drawers_and_hide_excluded_state_round_trip(self):
+        window = self.window
+        event_toggle = window.findChild(QToolButton, "eventTypesToggle")
+        drivers_toggle = window.findChild(QToolButton, "driversToggle")
+        hide_toggle = window.findChild(QCheckBox, "hideExcludedToggle")
+
+        event_toggle.click()
+        drivers_toggle.click()
+        hide_toggle.setChecked(True)
+        loaded = window.settings_store.load()
+        self.assertTrue(loaded.event_types_expanded)
+        self.assertTrue(loaded.drivers_expanded)
+        self.assertTrue(loaded.hide_excluded)
+
+        # An ordinary autosave still carries all three view-state values.
+        window.intro_seconds.setValue(9.0)
+        loaded = window.settings_store.load()
+        self.assertEqual(9.0, loaded.intro_seconds)
+        self.assertTrue(loaded.event_types_expanded)
+        self.assertTrue(loaded.drivers_expanded)
+        self.assertTrue(loaded.hide_excluded)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.findChild(QToolButton, "eventTypesToggle").isChecked())
+        self.assertFalse(reopened.findChild(QWidget, "eventTypesPanel").isHidden())
+        self.assertTrue(reopened.findChild(QToolButton, "driversToggle").isChecked())
+        self.assertFalse(reopened.findChild(QWidget, "driversPanel").isHidden())
+        self.assertTrue(reopened.findChild(QCheckBox, "hideExcludedToggle").isChecked())
+
+        # Drawer state is view state: it persists during a Recording run without
+        # carrying a programmatic edit to a locked setting.
+        saved_pre = window.settings_store.load().pre_roll
+        window._begin_activity("record")
+        try:
+            self.assertTrue(all(toggle.isEnabled() for toggle in (event_toggle, drivers_toggle)))
+            window.pre.setValue(11.0)
+            event_toggle.click()
+            drivers_toggle.click()
+            loaded = window.settings_store.load()
+            self.assertFalse(loaded.event_types_expanded)
+            self.assertFalse(loaded.drivers_expanded)
+            self.assertEqual(saved_pre, loaded.pre_roll)
+        finally:
+            window._finish_activity("record")
+
+    def test_event_type_options_follow_the_discovery_source_list(self):
+        window = self.window
+        panel = window.findChild(QWidget, "eventTypesPanel")
+        self.assertEqual(
+            [
+                "Race start", "Replay markers", "Player incident count",
+                "Spin", "Off-track", "Near-miss candidate",
+            ],
+            [checkbox.text() for checkbox in window.filter_checkboxes.values()],
+        )
+        self.assertEqual(
+            {key for key, _label in settings_module.event_type_options()},
+            set(window.filter_checkboxes),
+        )
+
+        # Removing a kind from the discovery thresholds removes its filter
+        # option too; no stale checkbox is left in the drawer.
+        reduced = {
+            key: value for key, value in settings_module.DEFAULT_CANDIDATE_THRESHOLDS.items()
+            if key != "spin"
+        }
+        with patch.dict(settings_module.DEFAULT_CANDIDATE_THRESHOLDS, reduced, clear=True):
+            with patch.object(main_window_module.QTimer, "singleShot"):
+                reopened = MainWindow()
+            self.addCleanup(reopened.deleteLater)
+            self.addCleanup(reopened.close)
+            labels = [checkbox.text() for checkbox in reopened.filter_checkboxes.values()]
+            self.assertNotIn("Spin", labels)
+            self.assertNotIn("spin", reopened.filter_checkboxes)
+            self.assertNotIn("spin", reopened._settings_from_ui().filters)
 
     def test_excluded_rows_are_dimmed_but_still_visible(self):
         window = self.window
@@ -415,6 +575,100 @@ class EventTableTests(unittest.TestCase):
         self.assertFalse(
             bool(window.table.cellWidget(rebuilt_row, 0).property("excluded"))
         )
+
+    def test_hide_excluded_hides_only_excluded_rows_and_restores_them(self):
+        window = self.window
+        window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}
+            ],
+        })
+        included = self._marker(frame=600, time=10.0)
+        excluded = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        excluded.include = False
+        window._add_event(included)
+        window._add_event(excluded)
+        included_row = window._row_by_event_id[included.event_id]
+        excluded_row = window._row_by_event_id[excluded.event_id]
+        hide = window.findChild(QCheckBox, "hideExcludedToggle")
+        events = (included, excluded)
+        snapshot = {event.event_id: event.to_dict() for event in events}
+
+        # Every Event is listed by default; the excluded one is merely dimmed.
+        self.assertFalse(hide.isChecked())
+        self.assertFalse(window.table.isRowHidden(excluded_row))
+        self.assertFalse(window.table.isRowHidden(included_row))
+        self.assertTrue(window.table.cellWidget(excluded_row, 0).property("excluded"))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+
+        hide.setChecked(True)
+        self.assertTrue(window.table.isRowHidden(excluded_row))
+        self.assertFalse(window.table.isRowHidden(included_row))
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+        self.assertTrue(window.table.cellWidget(excluded_row, 0).property("excluded"))
+        self.assertEqual(snapshot, {event.event_id: event.to_dict() for event in events})
+
+        hide.setChecked(False)
+        self.assertFalse(window.table.isRowHidden(excluded_row))
+        self.assertFalse(window.table.isRowHidden(included_row))
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+        self.assertEqual(snapshot, {event.event_id: event.to_dict() for event in events})
+
+    def test_hide_excluded_follows_include_edits_filters_and_new_events(self):
+        window = self.window
+        hide = window.findChild(QCheckBox, "hideExcludedToggle")
+        marker = self._marker(frame=600, time=10.0)
+        spin = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        window._add_event(marker)
+        window._add_event(spin)
+        hide.setChecked(True)
+        spin_row = window._row_by_event_id[spin.event_id]
+
+        # A manual Include edit changes visibility without touching the row.
+        window.table.cellWidget(spin_row, 0).setChecked(False)
+        self.assertTrue(window.table.isRowHidden(spin_row))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        window.table.cellWidget(spin_row, 0).setChecked(True)
+        self.assertFalse(window.table.isRowHidden(spin_row))
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+
+        # Retroactive filter changes and later Events follow the same rule.
+        window.chk_spin.setChecked(False)
+        self.assertTrue(window.table.isRowHidden(spin_row))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        later = self._hint(
+            kind="Spin", frame=720, time=12.0, car_idx=5, driver_name="Dana"
+        )
+        window._add_event(later)
+        later_row = window._row_by_event_id[later.event_id]
+        self.assertTrue(window.table.isRowHidden(later_row))
+        self.assertFalse(window.table.isRowHidden(window._row_by_event_id[marker.event_id]))
+        self.assertEqual("1 of 3 Events included", window.filter_count.text())
+        self.assertEqual(3, window.table.rowCount())
+
+        window.chk_spin.setChecked(True)
+        self.assertFalse(window.table.isRowHidden(spin_row))
+        self.assertFalse(window.table.isRowHidden(later_row))
+        self.assertEqual("3 of 3 Events included", window.filter_count.text())
+
+        # A rebuild keeps both the rows and their visibility in step.
+        window.chk_spin.setChecked(False)
+        window._rebuild_event_table()
+        self.assertTrue(window.table.isRowHidden(window._row_by_event_id[spin.event_id]))
+        self.assertTrue(window.table.isRowHidden(window._row_by_event_id[later.event_id]))
+        self.assertFalse(window.table.isRowHidden(window._row_by_event_id[marker.event_id]))
+        self.assertEqual("1 of 3 Events included", window.filter_count.text())
 
     def test_filter_count_tracks_row_edits_and_disables_record_at_zero(self):
         window = self.window
@@ -1005,6 +1259,321 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(1, self.window._row_by_event_id[tied_marker.event_id])
         self.assertEqual(2, self.window._row_by_event_id[later.event_id])
 
+    def _show_scrollable_table(self, count=14):
+        """Show the real table with enough Events to make scrolling possible."""
+
+        for index in range(count):
+            self.window._add_event(self._marker(
+                frame=600 + index * 600,
+                time=10.0 + index * 10.0,
+                car_idx=3 + index,
+                driver_name=f"Driver {index}",
+            ))
+        self.window.resize(1200, 600)
+        self.window.show()
+        self.app.processEvents()
+        self.app.processEvents()
+        scroll = self.window.table.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        return scroll
+
+    def _event_row_is_visible(self, event):
+        row = self.window._row_by_event_id[event.event_id]
+        index = self.window.table.model().index(row, 1)
+        rect = self.window.table.visualRect(index)
+        return rect.intersects(self.window.table.viewport().rect())
+
+    def _review_values(self, event):
+        """Include and all review-owned cells that activity must not rewrite."""
+
+        row = self.window._row_by_event_id[event.event_id]
+        return (
+            self.window.table.cellWidget(row, 0).isChecked(),
+            tuple(
+                self.window.table.item(row, column).text()
+                for column in range(1, 8)
+            ),
+        )
+
+    @staticmethod
+    def _autoscroll_checkbox(window):
+        """Find the labelled autoscroll control through the GUI seam."""
+
+        matches = [
+            checkbox for checkbox in window.findChildren(QCheckBox)
+            if "autoscroll" in checkbox.text().casefold()
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                f"expected one labelled autoscroll control, found {len(matches)}"
+            )
+        return matches[0]
+
+    def test_autoscroll_new_replay_marker_at_start_of_sorted_table(self):
+        scroll = self._show_scrollable_table()
+        scroll.setValue(scroll.maximum())
+
+        early = self._marker(frame=60, time=1.0, car_idx=50, driver_name="Early")
+        self.window._add_event(early)
+
+        self.assertEqual(0, self.window._row_by_event_id[early.event_id])
+        self.assertTrue(self._event_row_is_visible(early))
+        self.assertEqual(0, scroll.value())
+
+    def test_autoscroll_new_event_in_middle_of_sorted_table(self):
+        scroll = self._show_scrollable_table()
+        scroll.setValue(scroll.maximum())
+
+        middle = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Middle")
+        self.window._add_event(middle)
+
+        row = self.window._row_by_event_id[middle.event_id]
+        self.assertEqual(5, row)
+        self.assertTrue(self._event_row_is_visible(middle))
+        self.assertLess(scroll.value(), scroll.maximum())
+
+    def test_autoscroll_new_event_at_end_of_sorted_table(self):
+        scroll = self._show_scrollable_table()
+        scroll.setValue(0)
+
+        latest = self._marker(frame=9_000, time=150.0, car_idx=50, driver_name="Latest")
+        self.window._add_event(latest)
+
+        row = self.window._row_by_event_id[latest.event_id]
+        self.assertEqual(self.window.table.rowCount() - 1, row)
+        self.assertTrue(self._event_row_is_visible(latest))
+        self.assertEqual(scroll.maximum(), scroll.value())
+
+    def test_autoscroll_rapid_additions_end_on_most_recent_event(self):
+        self._show_scrollable_table()
+        scroll = self.window.table.verticalScrollBar()
+        scroll.setValue(0)
+
+        late = self._marker(frame=9_000, time=150.0, car_idx=50, driver_name="Late")
+        early = self._marker(frame=60, time=1.0, car_idx=51, driver_name="Early")
+        middle = self._marker(frame=3_300, time=55.0, car_idx=52, driver_name="Middle")
+        for event in (late, early, middle):
+            self.window._add_event(event)
+
+        self.assertTrue(self._event_row_is_visible(middle))
+        self.assertFalse(self._event_row_is_visible(early))
+        self.assertFalse(self._event_row_is_visible(late))
+
+    def test_autoscroll_follows_each_discovery_kind(self):
+        self._show_scrollable_table()
+        race_start = Incident(
+            time=55.0,
+            frame=3_300,
+            session_num=0,
+            car_idx=None,
+            kind="Race start",
+            severity="Info",
+            description="Race start",
+            source="Race start detector",
+        )
+        kinds = [
+            self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Marker"),
+            self._hint(frame=3_300, time=55.0, car_idx=51, driver_name="Candidate"),
+            race_start,
+        ]
+        scroll = self.window.table.verticalScrollBar()
+
+        for event in kinds:
+            with self.subTest(kind=event.kind):
+                scroll.setValue(0)
+                self.window._add_event(event)
+                self.assertTrue(self._event_row_is_visible(event))
+
+    def test_autoscroll_rapid_status_updates_end_on_most_recent_event(self):
+        scroll = self._show_scrollable_table()
+        events = list(self.window.incidents)
+        first, middle, latest = events[1], events[7], events[-2]
+        # A reviewer-owned Include choice and driver edit must survive scrolling.
+        self.window.table.cellWidget(self.window._row_by_event_id[first.event_id], 0).setChecked(False)
+        self.window.table.item(self.window._row_by_event_id[first.event_id], 3).setText("Edited driver")
+        before = {event.event_id: self._review_values(event) for event in (first, middle, latest)}
+        scroll.setValue(0)
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            recorder = self.window.recorder
+            for event, status in (
+                (first, "Recorded"),
+                (middle, "Recorded (partial)"),
+                (latest, "No native file detected"),
+            ):
+                event.recording_status = status
+                recorder.event_done.emit(event)
+
+            self.assertTrue(self._event_row_is_visible(latest))
+            self.assertFalse(self._event_row_is_visible(first))
+            for event in (first, middle, latest):
+                with self.subTest(event=event.event_id):
+                    self.assertEqual(before[event.event_id], self._review_values(event))
+            self.assertEqual("Recorded", self.window.table.item(
+                self.window._row_by_event_id[first.event_id], 8).text())
+            self.assertEqual("Recorded (partial)", self.window.table.item(
+                self.window._row_by_event_id[middle.event_id], 8).text())
+            self.assertEqual("No native file detected", self.window.table.item(
+                self.window._row_by_event_id[latest.event_id], 8).text())
+        finally:
+            self.window._finish_activity("record")
+
+    def test_autoscroll_later_activity_wins_between_additions_and_status_updates(self):
+        self._show_scrollable_table()
+        events = list(self.window.incidents)
+        updated = events[2]
+        scroll = self.window.table.verticalScrollBar()
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            recorder = self.window.recorder
+            added = self._marker(frame=9_000, time=150.0, car_idx=50, driver_name="Later add")
+            self.window._add_event(added)
+            self.assertTrue(self._event_row_is_visible(added))
+
+            updated.recording_status = "Stopped"
+            recorder.event_done.emit(updated)
+            self.assertTrue(self._event_row_is_visible(updated))
+            self.assertFalse(self._event_row_is_visible(added))
+        finally:
+            self.window._finish_activity("record")
+
+    def test_disabling_autoscroll_leaves_scroll_position_on_addition_and_status_change(self):
+        scroll = self._show_scrollable_table()
+        self._autoscroll_checkbox(self.window).setChecked(False)
+        events = list(self.window.incidents)
+        updated = events[7]
+        scroll.setValue(scroll.maximum() // 2)
+        position = scroll.value()
+
+        added = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="No follow")
+        self.window._add_event(added)
+        self.assertEqual(position, scroll.value())
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertEqual(position, scroll.value())
+        finally:
+            self.window._finish_activity("record")
+
+    def test_autoscroll_control_is_visible_in_toolbar_with_drawer_collapsed(self):
+        window = self.window
+        checkbox = self._autoscroll_checkbox(window)
+        self.assertTrue(checkbox.isChecked())
+        self.assertEqual("Autoscroll to latest Event", checkbox.text())
+        self.assertEqual("autoscrollToggle", checkbox.objectName())
+
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        panel = window.findChild(QWidget, "eventTypesPanel")
+        self.assertIn(checkbox, toolbar.findChildren(QCheckBox))
+        review_groups = [
+            group for group in window.findChildren(QGroupBox)
+            if group.objectName() == "reviewFilters"
+        ]
+        self.assertEqual(1, len(review_groups))
+        self.assertNotIn(checkbox, review_groups[0].findChildren(QCheckBox))
+
+        window.show()
+        self.app.processEvents()
+        self.assertTrue(panel.isHidden())
+        self.assertTrue(checkbox.isVisible())
+
+    def test_enabled_autoscroll_follows_addition_and_status_change(self):
+        scroll = self._show_scrollable_table()
+        self._autoscroll_checkbox(self.window).setChecked(True)
+        scroll.setValue(scroll.maximum())
+
+        added = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Follow add")
+        self.window._add_event(added)
+        self.assertTrue(self._event_row_is_visible(added))
+
+        updated = self.window.incidents[1]
+        scroll.setValue(scroll.maximum())
+        self.assertFalse(self._event_row_is_visible(updated))
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertTrue(self._event_row_is_visible(updated))
+        finally:
+            self.window._finish_activity("record")
+
+    def test_hide_excluded_keeps_autoscroll_off_hidden_rows(self):
+        scroll = self._show_scrollable_table()
+        hide = self.window.findChild(QCheckBox, "hideExcludedToggle")
+        hide.setChecked(True)
+        updated = self.window.incidents[7]
+        updated_row = self.window._row_by_event_id[updated.event_id]
+        self.window.table.cellWidget(updated_row, 0).setChecked(False)
+        self.assertTrue(self.window.table.isRowHidden(updated_row))
+        scroll.setValue(scroll.maximum() // 2)
+        position = scroll.value()
+
+        scroll_calls = []
+        original_scroll = self.window.table.scrollToItem
+
+        def record_scroll(item, hint):
+            scroll_calls.append(item.row())
+            return original_scroll(item, hint)
+
+        with patch.object(
+            self.window.table, "scrollToItem", side_effect=record_scroll
+        ):
+            excluded = self._marker(
+                frame=3_300, time=55.0, car_idx=50, driver_name="Hidden add"
+            )
+            excluded.include = False
+            self.window._add_event(excluded)
+            self.assertTrue(
+                self.window.table.isRowHidden(
+                    self.window._row_by_event_id[excluded.event_id]
+                )
+            )
+            self.assertEqual([], scroll_calls)
+            self.assertEqual(position, scroll.value())
+
+            self.window._iracing_ready = True
+            with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+                self.window._start_recording()
+            try:
+                updated.recording_status = "Recorded"
+                self.window.recorder.event_done.emit(updated)
+                self.assertEqual([], scroll_calls)
+                self.assertEqual(position, scroll.value())
+            finally:
+                self.window._finish_activity("record")
+
+            # Showing the Events again must not replay a delayed scroll jump.
+            hide.setChecked(False)
+            for _ in range(4):
+                self.app.processEvents()
+            self.assertFalse(self.window.table.isRowHidden(
+                self.window._row_by_event_id[updated.event_id]
+            ))
+            self.assertEqual([], scroll_calls)
+            self.assertEqual(position, scroll.value())
+
+            # A visible Event still follows autoscroll exactly as #47/#48 require.
+            visible = self._marker(
+                frame=3_900, time=65.0, car_idx=51, driver_name="Visible add"
+            )
+            self.window._add_event(visible)
+            self.assertEqual(
+                [self.window._row_by_event_id[visible.event_id]], scroll_calls
+            )
+            self.assertTrue(self._event_row_is_visible(visible))
+
     def test_camera_picker_preserves_manual_group(self):
         self.window._camera_group_name = ""
         self.window._set_camera_group_options(self.window.camera_group_combo, 7)
@@ -1147,6 +1716,23 @@ class EventTableTests(unittest.TestCase):
         self.assertFalse(loaded.filters["replay_marker"])
         # An explicit save would announce itself in the log; autosave does not.
         self.assertNotIn("Settings saved to", self.window.log.toPlainText())
+
+    def test_autoscroll_preference_round_trips_and_defaults_to_enabled(self):
+        checkbox = self._autoscroll_checkbox(self.window)
+        self.assertTrue(checkbox.isChecked())
+        self.assertTrue(self.window.settings_store.load().autoscroll_enabled)
+
+        checkbox.setChecked(False)
+        self.assertFalse(self.window.settings_store.load().autoscroll_enabled)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+        self.assertFalse(self._autoscroll_checkbox(reopened).isChecked())
+
+        self._autoscroll_checkbox(reopened).setChecked(True)
+        self.assertTrue(self.window.settings_store.load().autoscroll_enabled)
 
     def test_no_save_settings_control_is_present(self):
         buttons = self.window.findChildren(QPushButton)
@@ -2489,7 +3075,13 @@ class EventTableTests(unittest.TestCase):
     def test_layout_is_composed_for_large_window_and_usable_when_narrow(self):
         window = self.window
         self.assertIsNone(window.findChild(QTabWidget))
-        self.assertIsNone(window.findChild(QScrollArea))
+        self.assertEqual(
+            [],
+            [
+                scroll for scroll in window.findChildren(QScrollArea)
+                if scroll.objectName() != "driversScrollArea"
+            ],
+        )
         note = window.findChild(QLabel, "nativeOnlyNote")
         for width, height in ((1600, 1000), (1240, 860)):
             with self.subTest(size=f"{width}x{height}"):
@@ -2526,7 +3118,13 @@ class EventTableTests(unittest.TestCase):
     def test_layout_constraints_keep_table_log_and_native_note_intact(self):
         window = self.window
         self.assertIsNone(window.findChild(QTabWidget))
-        self.assertIsNone(window.findChild(QScrollArea))
+        self.assertEqual(
+            [],
+            [
+                scroll for scroll in window.findChildren(QScrollArea)
+                if scroll.objectName() != "driversScrollArea"
+            ],
+        )
         grid_host = window.findChild(QWidget, "settingsGrid")
         self.assertEqual(2, grid_host.layout().columnCount())
         self.assertEqual(220, window.table.minimumHeight())
@@ -2557,18 +3155,701 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual("Review filters — included Event types", filters.title())
         count = window.findChild(QLabel, "filterCount")
         self.assertIsNotNone(count)
+        toolbar = window.findChild(QWidget, "reviewToolbar")
+        panel = window.findChild(QWidget, "eventTypesPanel")
+        self.assertIs(count.parent(), toolbar)
+        self.assertIn(filters, panel.findChildren(QGroupBox))
         _, root_widgets = self._root_layout_and_widgets(window)
         strip = window.findChild(QWidget, "statusStrip")
         for before, after in (
             (grid_host, note),
-            (note, filters),
-            (filters, window.table),
+            (note, toolbar),
+            (toolbar, panel),
+            (panel, window.table),
             (window.table, strip),
         ):
             with self.subTest(before=before.objectName(), after=after.objectName()):
                 self.assertLess(root_widgets.index(before), root_widgets.index(after))
         self.assertIs(window.progress.parent(), strip)
         self.assertIs(window.log.parent(), strip)
+
+
+class DriverInventoryTests(unittest.TestCase):
+    """Offscreen GUI tests for the replay's driver inventory (ticket #57)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    class _FakeSDK:
+        """The existing fake SDK gateway: DriverInfo comes from iRacing's SDK."""
+
+        latest = None
+
+        def __init__(self):
+            type(self).latest = self
+            self.is_connected = True
+
+        def startup(self):
+            return True
+
+        def shutdown(self):
+            return None
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+    def setUp(self):
+        type(self)._FakeSDK.values = {
+            "ReplayFrameNum": 120,
+            "ReplayFrameNumEnd": 480,
+            "ReplaySessionNum": 2,
+            "DriverInfo": {
+                "Drivers": [
+                    {"CarIdx": 0, "UserName": "Alice"},
+                    {"CarIdx": 3, "DisplayName": "Bob"},
+                    {"CarIdx": 7, "UserName": "Carol"},
+                ]
+            },
+        }
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        appdata_patch = patch.dict(os.environ, {"APPDATA": self._tmp.name})
+        appdata_patch.start()
+        self.addCleanup(appdata_patch.stop)
+        gateway = IRacingGateway(
+            sdk_factory=self._FakeSDK, irsdk_module=SimpleNamespace()
+        )
+        gateway_patch = patch.object(
+            main_window_module, "IRacingGateway", return_value=gateway
+        )
+        gateway_patch.start()
+        self.addCleanup(gateway_patch.stop)
+        self.window = self._make_window()
+
+    def _make_window(self):
+        """Construct a window without starting preflight (settings already seeded)."""
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        return window
+
+    def test_replay_loaded_before_any_scan_lists_every_reported_driver_included(self):
+        self.window._preflight_checked({"connected": True, "replay_loaded": True})
+
+        options = self.window.findChildren(QCheckBox, "driverOption")
+        self.assertEqual(["Alice", "Bob", "Carol"], [box.text() for box in options])
+        self.assertTrue(all(box.isChecked() for box in options))
+        self.assertTrue(self.window.findChild(QLabel, "driversEmpty").isHidden())
+        self.assertEqual(
+            "Drivers (3 of 3 included)",
+            self.window.findChild(QToolButton, "driversToggle").text(),
+        )
+
+    def test_saved_exclusion_applies_only_to_the_same_car_index_and_name(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+            # Same car index 7, different reported name: must not exclude Carol.
+            {"car_idx": 7, "driver_name": "Someone else"},
+        ]))
+        window = self._make_window()
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+
+        options = {
+            box.text(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertFalse(options["Bob"].isChecked())
+        self.assertTrue(options["Alice"].isChecked())
+        self.assertTrue(options["Carol"].isChecked())
+
+    def test_refresh_keeps_exclusions_and_drops_stale_car_index_names(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+        ]))
+        window = self._make_window()
+        report = {"connected": True, "replay_loaded": True}
+
+        window._preflight_checked(report)
+        window._preflight_checked(report)  # reconnect to the same replay
+        options = {
+            box.text(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertFalse(options["Bob"].isChecked())
+
+        # Another replay reuses car index 3 for a different driver and moves Bob.
+        type(self)._FakeSDK.values["DriverInfo"]["Drivers"] = [
+            {"CarIdx": 0, "UserName": "Alice"},
+            {"CarIdx": 3, "DisplayName": "Dave"},
+            {"CarIdx": 5, "UserName": "Bob"},
+            {"CarIdx": 9, "UserName": "Eve"},
+        ]
+        window._preflight_checked(report)
+        options = {
+            box.text(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertEqual(
+            ["Alice", "Bob", "Dave", "Eve"],
+            sorted(options),
+        )
+        self.assertTrue(all(box.isChecked() for box in options.values()))
+
+    def test_saved_settings_are_authoritative_after_a_later_refresh(self):
+        store = SettingsStore()
+        store.save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+        ]))
+        window = self._make_window()
+        report = {"connected": True, "replay_loaded": True}
+
+        window._preflight_checked(report)
+        self.assertFalse(next(
+            box for box in window.findChildren(QCheckBox, "driverOption")
+            if box.text() == "Bob"
+        ).isChecked())
+
+        store.save(AppSettings(excluded_drivers=[]))
+        window._apply_settings(store.load())
+        window._preflight_checked(report)
+        self.assertTrue(next(
+            box for box in window.findChildren(QCheckBox, "driverOption")
+            if box.text() == "Bob"
+        ).isChecked())
+
+    def test_discovering_events_never_adds_drivers_to_the_inventory(self):
+        window = self.window
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        before = [
+            box.text() for box in window.findChildren(QCheckBox, "driverOption")
+        ]
+
+        window._add_event(EventTableTests._marker(
+            car_idx=99, driver_name="Zed", driver_names=["Zed"]
+        ))
+        window._add_event(EventTableTests._marker(
+            car_idx=7, car_idx_b=55, driver_name="Carol",
+            driver_names=["Carol", "Unknown driver"],
+        ))
+
+        self.assertEqual(before, [
+            box.text() for box in window.findChildren(QCheckBox, "driverOption")
+        ])
+
+    def test_empty_state_shown_without_replay_or_driver_information(self):
+        window = self.window
+        empty = window.findChild(QLabel, "driversEmpty")
+        self.assertIsNotNone(empty)
+        self.assertFalse(empty.isHidden())
+        self.assertIn("No replay drivers", empty.text())
+        self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
+
+        window._preflight_checked({"connected": True, "replay_loaded": False})
+        self.assertFalse(empty.isHidden())
+        self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
+
+        type(self)._FakeSDK.values.pop("DriverInfo")
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        self.assertFalse(empty.isHidden())
+        self.assertEqual([], window.findChildren(QCheckBox, "driverOption"))
+
+    def test_drivers_drawer_hosts_bounded_scrollable_controls(self):
+        window = self.window
+        panel = window.findChild(QWidget, "driversPanel")
+        inventory = window.findChild(QGroupBox, "driverInventory")
+        search = window.findChild(QLineEdit, "driversSearch")
+        all_button = window.findChild(QPushButton, "driversSelectAll")
+        none_button = window.findChild(QPushButton, "driversSelectNone")
+        count = window.findChild(QLabel, "driversCount")
+        scroll = window.findChild(QScrollArea, "driversScrollArea")
+        empty = window.findChild(QLabel, "driversEmpty")
+        for widget in (inventory, search, all_button, none_button, count, scroll, empty):
+            self.assertIsNotNone(widget)
+
+        descendants = panel.findChildren(QWidget)
+        for widget in (inventory, search, all_button, none_button, count, scroll, empty):
+            self.assertIn(widget, descendants)
+        self.assertNotIn(
+            inventory,
+            window.findChild(QWidget, "eventTypesPanel").findChildren(QWidget),
+        )
+
+        self.assertIn("No replay drivers", empty.text())
+        self.assertFalse(empty.isHidden())
+        self.assertTrue(scroll.widgetResizable())
+        self.assertGreater(scroll.maximumHeight(), 0)
+        self.assertLessEqual(scroll.maximumHeight(), 280)
+        self.assertEqual(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded, scroll.verticalScrollBarPolicy()
+        )
+        self.assertEqual(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff, scroll.horizontalScrollBarPolicy()
+        )
+        for widget in (search, all_button, none_button):
+            self.assertNotEqual(Qt.FocusPolicy.NoFocus, widget.focusPolicy())
+
+    def test_search_narrows_options_while_bulk_actions_and_count_use_full_list(self):
+        type(self)._FakeSDK.values["DriverInfo"]["Drivers"] = [
+            {"CarIdx": index, "UserName": f"Driver {index:02d}"}
+            for index in range(40)
+        ]
+        window = self.window
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        window.findChild(QToolButton, "driversToggle").click()
+        window.resize(1240, 860)
+        window.show()
+        self.app.processEvents()
+        self.app.processEvents()
+
+        options = window.findChildren(QCheckBox, "driverOption")
+        scroll = window.findChild(QScrollArea, "driversScrollArea")
+        count = window.findChild(QLabel, "driversCount")
+        toggle = window.findChild(QToolButton, "driversToggle")
+        self.assertEqual(40, len(options))
+        self.assertLessEqual(scroll.height(), scroll.maximumHeight())
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        self.assertGreaterEqual(window.table.height(), 220)
+        self.assertEqual("40 of 40 included", count.text())
+        self.assertEqual("Drivers (40 of 40 included)", toggle.text())
+
+        search = window.findChild(QLineEdit, "driversSearch")
+        search.setText("driver 07")
+        self.assertEqual(
+            ["Driver 07"], [box.text() for box in options if box.isVisible()]
+        )
+        self.assertEqual("40 of 40 included", count.text())
+
+        window.findChild(QPushButton, "driversSelectNone").click()
+        self.assertFalse(any(box.isChecked() for box in options))
+        self.assertEqual("0 of 40 included", count.text())
+        self.assertEqual("Drivers (0 of 40 included)", toggle.text())
+        self.assertEqual(
+            list(range(40)),
+            [
+                entry["car_idx"]
+                for entry in window.settings_store.load().excluded_drivers
+            ],
+        )
+
+        window.findChild(QPushButton, "driversSelectAll").click()
+        self.assertTrue(all(box.isChecked() for box in options))
+        self.assertEqual("40 of 40 included", count.text())
+        self.assertEqual([], window.settings_store.load().excluded_drivers)
+
+    def test_options_expose_accessible_names_and_checked_state_and_lock_on_record(self):
+        window = self.window
+        window._preflight_checked({"connected": True, "replay_loaded": True})
+        toggle = window.findChild(QToolButton, "driversToggle")
+        toggle.click()
+        options = {
+            box.accessibleName(): box
+            for box in window.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertEqual(["Alice", "Bob", "Carol"], sorted(options))
+        for name, box in options.items():
+            self.assertEqual(name, box.text())
+            interface = QAccessible.queryAccessibleInterface(box)
+            self.assertEqual(name, interface.text(QAccessible.Text.Name))
+            self.assertTrue(interface.state().checkable)
+            self.assertTrue(bool(interface.state().checked))
+
+        options["Bob"].setChecked(False)
+        interface = QAccessible.queryAccessibleInterface(options["Bob"])
+        self.assertFalse(bool(interface.state().checked))
+        self.assertEqual("Drivers (2 of 3 included)", toggle.text())
+        self.assertEqual(
+            [{"car_idx": 3, "driver_name": "Bob"}],
+            window.settings_store.load().excluded_drivers,
+        )
+
+        controls = (
+            window.findChild(QLineEdit, "driversSearch"),
+            window.findChild(QPushButton, "driversSelectAll"),
+            window.findChild(QPushButton, "driversSelectNone"),
+            *options.values(),
+        )
+        window._begin_activity("record")
+        try:
+            self.assertTrue(all(not control.isEnabled() for control in controls))
+            self.assertTrue(toggle.isEnabled())
+        finally:
+            window._finish_activity("record")
+        self.assertTrue(all(control.isEnabled() for control in controls))
+
+
+class DriverInclusionTests(unittest.TestCase):
+    """Offscreen GUI tests for the shared inclusion predicate (ticket #58)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    class _FakeSDK:
+        """The existing fake SDK gateway: driver names come from iRacing's SDK."""
+
+        latest = None
+
+        def __init__(self):
+            type(self).latest = self
+            self.is_connected = True
+
+        def startup(self):
+            return True
+
+        def shutdown(self):
+            return None
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+    def setUp(self):
+        type(self)._FakeSDK.values = {
+            "ReplayFrameNum": 120,
+            "ReplayFrameNumEnd": 480,
+            "ReplaySessionNum": 2,
+            "DriverInfo": {
+                "Drivers": [
+                    {"CarIdx": 0, "UserName": "Alice"},
+                    {"CarIdx": 3, "DisplayName": "Bob"},
+                    {"CarIdx": 7, "UserName": "Carol"},
+                ]
+            },
+        }
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        appdata_patch = patch.dict(os.environ, {"APPDATA": self._tmp.name})
+        appdata_patch.start()
+        self.addCleanup(appdata_patch.stop)
+        gateway = IRacingGateway(
+            sdk_factory=self._FakeSDK, irsdk_module=SimpleNamespace()
+        )
+        gateway_patch = patch.object(
+            main_window_module, "IRacingGateway", return_value=gateway
+        )
+        gateway_patch.start()
+        self.addCleanup(gateway_patch.stop)
+        self.window = self._make_window()
+        self.window._preflight_checked(self._report())
+
+    @staticmethod
+    def _report():
+        return {
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}
+            ],
+        }
+
+    def _make_window(self):
+        """Construct a window without starting preflight (settings already seeded)."""
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        return window
+
+    def _driver_box(self, name, window=None):
+        window = window or self.window
+        return next(
+            box for box in window.findChildren(QCheckBox, "driverOption")
+            if box.text() == name
+        )
+
+    def _scan_events(self, events, window=None):
+        """Drive discovery through the fake replay-marker scanner GUI seam."""
+
+        window = window or self.window
+        scanners = []
+
+        def scan_factory(*args, **kwargs):
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        with patch.object(main_window_module, "ReplayMarkerScan", scan_factory):
+            window._start_official_scan()
+            for event in events:
+                scanners[0].marker_found.emit(event)
+            scanners[0].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,)))
+        return scanners[0]
+
+    @staticmethod
+    def _multi_driver_event(**overrides):
+        values = dict(
+            time=10.0, frame=600, session_num=2,
+            car_idx=0, car_idx_b=3, driver_name="Alice",
+            driver_names=["Alice", "Bob"],
+        )
+        values.update(overrides)
+        return EventTableTests._marker(**values)
+
+    @staticmethod
+    def _race_start_event(**overrides):
+        values = dict(
+            time=1.0, frame=100, session_num=2, kind="Race start",
+            source="Race start detector", car_idx=None, driver_name="",
+        )
+        values.update(overrides)
+        return EventTableTests._marker(**values)
+
+    def test_multi_driver_event_included_while_any_driver_selected(self):
+        window = self.window
+        multi = self._multi_driver_event()
+        race_start = self._race_start_event()
+        driverless = EventTableTests._marker(
+            frame=300, time=3.0, session_num=2, car_idx=None, driver_name=""
+        )
+        self._scan_events([race_start, driverless, multi])
+        self.assertEqual(3, window.table.rowCount())
+
+        self._driver_box("Bob").setChecked(False)
+        self.assertTrue(multi.include)
+        self.assertTrue(window.table.cellWidget(
+            window._row_by_event_id[multi.event_id], 0
+        ).isChecked())
+
+        self._driver_box("Alice").setChecked(False)
+        multi_row = window._row_by_event_id[multi.event_id]
+        self.assertFalse(multi.include)
+        self.assertFalse(window.table.cellWidget(multi_row, 0).isChecked())
+        self.assertTrue(window.table.cellWidget(multi_row, 0).property("excluded"))
+        self.assertFalse(window.table.isRowHidden(multi_row))
+        self.assertEqual(3, window.table.rowCount())
+        self.assertEqual("2 of 3 Events included", window.filter_count.text())
+
+        for driverless_event in (race_start, driverless):
+            with self.subTest(event=driverless_event.kind):
+                row = window._row_by_event_id[driverless_event.event_id]
+                self.assertTrue(driverless_event.include)
+                self.assertTrue(window.table.cellWidget(row, 0).isChecked())
+                self.assertFalse(window.table.cellWidget(row, 0).property("excluded"))
+                self.assertFalse(window.table.isRowHidden(row))
+
+    def test_event_type_and_driver_filters_combine_with_and(self):
+        window = self.window
+        self._driver_box("Bob").setChecked(False)
+        event = self._multi_driver_event()
+        self._scan_events([event])
+        row = window._row_by_event_id[event.event_id]
+
+        def state():
+            checkbox = window.table.cellWidget(row, 0)
+            return (
+                event.include,
+                checkbox.isChecked(),
+                bool(checkbox.property("excluded")),
+            )
+
+        self.assertEqual((True, True, False), state())  # Alice is still selected
+
+        window.chk_marker.setChecked(False)
+        self.assertEqual((False, False, True), state())
+        window.chk_marker.setChecked(True)
+        self.assertEqual((True, True, False), state())
+
+        self._driver_box("Alice").setChecked(False)
+        self.assertEqual((False, False, True), state())
+        window.chk_marker.setChecked(False)
+        window.chk_marker.setChecked(True)
+        self.assertEqual((False, False, True), state())  # type ON cannot revive it
+
+        self._driver_box("Alice").setChecked(True)
+        self.assertEqual((True, True, False), state())
+        window.chk_marker.setChecked(False)
+        self.assertEqual((False, False, True), state())
+        window.chk_marker.setChecked(True)
+        self.assertEqual((True, True, False), state())
+
+    def test_new_events_inherit_current_driver_selection(self):
+        window = self.window
+        first = self._multi_driver_event()
+        self._scan_events([first])
+        self.assertTrue(first.include)
+
+        self._driver_box("Alice").setChecked(False)
+        self._driver_box("Bob").setChecked(False)
+        self.assertFalse(first.include)
+
+        later = self._multi_driver_event(frame=700, time=11.0)
+        self._scan_events([later])
+        self.assertFalse(later.include)
+        row = window._row_by_event_id[later.event_id]
+        checkbox = window.table.cellWidget(row, 0)
+        self.assertFalse(checkbox.isChecked())
+        self.assertTrue(checkbox.property("excluded"))
+        self.assertFalse(window.table.isRowHidden(row))
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("0 of 2 Events included", window.filter_count.text())
+
+        # A driverless Event discovered after the exclusions is governed by
+        # its Event type alone.
+        race_start = self._race_start_event(frame=800, time=12.0)
+        self._scan_events([race_start])
+        self.assertTrue(race_start.include)
+        self.assertEqual("1 of 3 Events included", window.filter_count.text())
+
+    def test_driver_toggle_changes_only_include_emphasis_and_record_gating(self):
+        window = self.window
+        event = self._multi_driver_event()
+        self._scan_events([event])
+        row = window._row_by_event_id[event.event_id]
+        # User-owned Drivers edit: the editable cell is never a driver key.
+        window.table.item(row, 3).setText("Alice, Bob, Carol")
+        self.assertTrue(event.drivers_edited)
+        event.recording_status = "Recorded"
+        window._refresh_event_row(event)
+        identity = event.event_id
+        provenance = event.provenance
+        severity = event.severity
+        status = event.recording_status
+
+        self._driver_box("Bob").setChecked(False)
+        self.assertTrue(event.include)  # Alice is still selected
+        self._driver_box("Alice").setChecked(False)
+        self.assertFalse(event.include)
+        checkbox = window.table.cellWidget(row, 0)
+        self.assertFalse(checkbox.isChecked())
+        self.assertTrue(checkbox.property("excluded"))
+        self.assertFalse(window.table.isRowHidden(row))
+        self.assertEqual(1, window.table.rowCount())
+
+        self.assertEqual(identity, event.event_id)
+        self.assertEqual(0, event.car_idx)
+        self.assertEqual(3, event.car_idx_b)
+        self.assertEqual(["Alice", "Bob", "Carol"], event.driver_names)
+        self.assertEqual("Alice, Bob, Carol", window.table.item(row, 3).text())
+        self.assertTrue(event.drivers_edited)
+        self.assertEqual(provenance, event.provenance)
+        self.assertEqual(severity, event.severity)
+        self.assertEqual(status, event.recording_status)
+        self.assertEqual("Recorded", window.table.item(row, 8).text())
+        self.assertEqual("0 of 1 Events included", window.filter_count.text())
+        self.assertFalse(window.record_btn.isEnabled())
+
+        self._driver_box("Alice").setChecked(True)
+        self.assertTrue(event.include)
+        self.assertTrue(window.record_btn.isEnabled())
+        recorder_calls = []
+
+        class CapturingRecorder(_FakeRecorder):
+            def __init__(self, events, *args, **kwargs):
+                recorder_calls.append(events)
+                super().__init__(*args, **kwargs)
+
+        with patch.object(main_window_module, "NativeRecorder", CapturingRecorder):
+            window._start_recording()
+        try:
+            self.assertEqual([event], recorder_calls[0])
+        finally:
+            window._finish_activity("record")
+
+    def test_exclusions_persist_and_restore_in_a_fresh_window(self):
+        window = self.window
+        self._driver_box("Bob").setChecked(False)
+        self._driver_box("Alice").setChecked(False)
+        self.assertEqual([
+            {"car_idx": 0, "driver_name": "Alice"},
+            {"car_idx": 3, "driver_name": "Bob"},
+        ], SettingsStore().load().excluded_drivers)
+
+        fresh = self._make_window()
+        fresh._preflight_checked(self._report())
+        options = {
+            box.text(): box
+            for box in fresh.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertFalse(options["Alice"].isChecked())
+        self.assertFalse(options["Bob"].isChecked())
+        self.assertTrue(options["Carol"].isChecked())
+        self.assertEqual(
+            "Drivers (1 of 3 included)",
+            fresh.findChild(QToolButton, "driversToggle").text(),
+        )
+
+        multi = self._multi_driver_event()
+        race_start = self._race_start_event()
+        self._scan_events([race_start, multi], window=fresh)
+        self.assertFalse(multi.include)
+        self.assertTrue(race_start.include)
+        self.assertEqual("1 of 2 Events included", fresh.filter_count.text())
+
+    def test_preflight_refresh_re_decides_include_on_existing_events(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+        ]))
+        window = self._make_window()
+        report = self._report()
+        window._preflight_checked(report)
+        event = EventTableTests._marker(
+            frame=600, time=10.0, session_num=2,
+            car_idx=3, driver_name="Bob", driver_names=["Bob"],
+        )
+        window._add_event(event)
+        self.assertFalse(event.include)
+        row = window._row_by_event_id[event.event_id]
+        self.assertFalse(window.table.cellWidget(row, 0).isChecked())
+        self.assertEqual("0 of 1 Events included", window.filter_count.text())
+
+        # Reconnecting to the same replay keeps the saved exclusion on Include.
+        window._preflight_checked(report)
+        self.assertFalse(event.include)
+        row = window._row_by_event_id[event.event_id]
+        self.assertFalse(window.table.cellWidget(row, 0).isChecked())
+
+        # A different replay reuses car index 3 for a different reported name,
+        # so the saved exclusion no longer applies to this existing Event.
+        type(self)._FakeSDK.values["DriverInfo"]["Drivers"] = [
+            {"CarIdx": 3, "DisplayName": "Dave"},
+        ]
+        window._preflight_checked(report)
+        self.assertTrue(event.include)
+        row = window._row_by_event_id[event.event_id]
+        self.assertTrue(window.table.cellWidget(row, 0).isChecked())
+        self.assertEqual("1 of 1 Events included", window.filter_count.text())
+
+    def test_toggling_one_driver_keeps_saved_exclusions_absent_from_replay(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+            # Zed belongs to another replay; its saved exclusion must survive.
+            {"car_idx": 99, "driver_name": "Zed"},
+        ]))
+        window = self._make_window()
+        window._preflight_checked(self._report())
+        self.assertFalse(self._driver_box("Bob", window).isChecked())
+
+        self._driver_box("Carol", window).setChecked(False)
+        exclusions = SettingsStore().load().excluded_drivers
+        for excluded in (
+            {"car_idx": 3, "driver_name": "Bob"},
+            {"car_idx": 7, "driver_name": "Carol"},
+            {"car_idx": 99, "driver_name": "Zed"},
+        ):
+            with self.subTest(excluded=excluded):
+                self.assertIn(excluded, exclusions)
+
+    def test_driver_options_are_locked_during_a_recording_run(self):
+        window = self.window
+        self._scan_events([self._multi_driver_event()])
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            window._start_recording()
+        try:
+            alice = self._driver_box("Alice")
+            self.assertFalse(alice.isEnabled())
+            saved_before = SettingsStore().load().excluded_drivers
+
+            # Even a programmatic change cannot rewrite inclusion mid-run.
+            alice.setChecked(False)
+            self.assertTrue(window.driver_inventory[(0, "Alice")])
+            self.assertEqual(1, sum(event.include for event in window.incidents))
+            self.assertEqual(saved_before, SettingsStore().load().excluded_drivers)
+        finally:
+            window._finish_activity("record")
 
 
 if __name__ == "__main__":

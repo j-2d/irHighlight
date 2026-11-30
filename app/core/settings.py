@@ -36,6 +36,48 @@ DEFAULT_CANDIDATE_THRESHOLDS: dict[str, float | int] = {
     "near_miss": 0.00035,
 }
 
+# Labels for the Candidate kinds that discovery can produce. The keys are the
+# same short keys as the thresholds above, so a kind removed from discovery
+# cannot leave a stale Event type option in the review drawer.
+CANDIDATE_KIND_LABELS: dict[str, str] = {
+    "player_incident": "Player incident count",
+    "spin": "Spin",
+    "offtrack": "Off-track",
+    "near_miss": "Near-miss candidate",
+}
+
+_NON_CANDIDATE_EVENT_TYPES: tuple[tuple[str, str], ...] = (
+    ("race_start", "Race start"),
+    ("replay_marker", "Replay markers"),
+)
+
+
+def event_type_options() -> tuple[tuple[str, str], ...]:
+    """Return the Event type filters in their review-toolbar order.
+
+    Candidate options follow ``DEFAULT_CANDIDATE_THRESHOLDS``, the same source
+    list the detector uses, so removing a Candidate kind removes its filter.
+    """
+
+    keys = set(DEFAULT_CANDIDATE_THRESHOLDS)
+    candidates = [
+        (key, label) for key, label in CANDIDATE_KIND_LABELS.items() if key in keys
+    ]
+    candidates.extend(
+        (key, key.replace("_", " ").title())
+        for key in DEFAULT_CANDIDATE_THRESHOLDS
+        if key not in CANDIDATE_KIND_LABELS
+    )
+    return _NON_CANDIDATE_EVENT_TYPES + tuple(candidates)
+
+
+def default_event_type_filters() -> dict[str, bool]:
+    """Defaults for each Event type option; only Near-miss starts disabled."""
+
+    return {
+        key: key != "near_miss" for key, _label in event_type_options()
+    }
+
 CANDIDATE_THRESHOLD_LIMITS: dict[str, tuple[float | int, float | int]] = {
     "player_incident": (1, 50),
     "offtrack": (1, 20),
@@ -146,14 +188,7 @@ class AppSettings:
     overlay_height: int = 0
     overlay_fps: int = 0
 
-    filters: dict[str, bool] = field(default_factory=lambda: {
-        "race_start": True,
-        "replay_marker": True,
-        "player_incident": True,
-        "spin": True,
-        "offtrack": True,
-        "near_miss": False,
-    })
+    filters: dict[str, bool] = field(default_factory=default_event_type_filters)
     # Session scope for Replay marker scans and optional Candidate scans.
     # "current" selects the current Replay Session; "all" selects all;
     # "custom" restores scan_session_nums against currently available sessions.
@@ -169,6 +204,20 @@ class AppSettings:
     # collapsed so older settings files open with the compact layout.
     candidate_advanced_expanded: bool = False
     overlay_advanced_expanded: bool = False
+
+    # Review-table autoscroll follows the latest Event activity by default.
+    autoscroll_enabled: bool = True
+    # Driver filters. Only exclusions are saved; every other driver in the
+    # loaded replay is included. An exclusion is keyed by the car index and the
+    # driver name iRacing reported for it, so a reused index cannot exclude a
+    # different driver.
+    excluded_drivers: list[dict[str, Any]] = field(default_factory=list)
+    # Opt-in row visibility: off means every Event stays listed.
+    hide_excluded: bool = False
+    # Persisted view state for the review toolbar drawers. Both start collapsed
+    # so older settings files open with the compact layout.
+    event_types_expanded: bool = False
+    drivers_expanded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -201,6 +250,37 @@ class AppSettings:
             candidate = value.get(name, default)
             return candidate if isinstance(candidate, bool) else default
 
+        def exclusions(raw: Any) -> list[dict[str, Any]]:
+            """Keep only complete car-index/name pairs; included drivers are implicit."""
+
+            if not isinstance(raw, list):
+                return []
+            entries: list[dict[str, Any]] = []
+            seen: set[tuple[int, str]] = set()
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                raw_index = item.get("car_idx")
+                raw_name = item.get("driver_name")
+                if isinstance(raw_index, bool) or not isinstance(raw_name, str):
+                    continue
+                if not raw_name.strip():
+                    continue
+                try:
+                    car_index = int(raw_index)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if car_index < 0 or (
+                    isinstance(raw_index, float) and raw_index != car_index
+                ):
+                    continue
+                key = (car_index, raw_name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append({"car_idx": car_index, "driver_name": raw_name})
+            return entries
+
         corner_mode = text("race_start_corner_mode", defaults.race_start_corner_mode)
         if corner_mode not in {"heuristic", "manual_frame", "manual_lap_pct", "seconds_after_start"}:
             corner_mode = defaults.race_start_corner_mode
@@ -222,6 +302,8 @@ class AppSettings:
                     scan_session_nums.append(int(item))
                 except (TypeError, ValueError):
                     continue
+
+        excluded_drivers = exclusions(value.get("excluded_drivers"))
 
         known = {
             "pre_roll": number("pre_roll", defaults.pre_roll, 0.0, 60.0),
@@ -282,6 +364,14 @@ class AppSettings:
             "overlay_advanced_expanded": boolean(
                 "overlay_advanced_expanded", defaults.overlay_advanced_expanded
             ),
+            "autoscroll_enabled": boolean(
+                "autoscroll_enabled", defaults.autoscroll_enabled
+            ),
+            "hide_excluded": boolean("hide_excluded", defaults.hide_excluded),
+            "event_types_expanded": boolean(
+                "event_types_expanded", defaults.event_types_expanded
+            ),
+            "drivers_expanded": boolean("drivers_expanded", defaults.drivers_expanded),
         }
         filters = defaults.filters.copy()
         if isinstance(value.get("filters"), dict):
@@ -304,7 +394,12 @@ class AppSettings:
                     integer=key in CANDIDATE_THRESHOLD_INTEGER_KEYS,
                     source=saved_thresholds,
                 )
-        return cls(**known, filters=filters, candidate_thresholds=candidate_thresholds)
+        return cls(
+            **known,
+            filters=filters,
+            candidate_thresholds=candidate_thresholds,
+            excluded_drivers=excluded_drivers,
+        )
 
 
 class SettingsStore:

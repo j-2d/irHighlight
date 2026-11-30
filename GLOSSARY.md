@@ -8,6 +8,10 @@ irHighlights reviews an iRacing replay for moments worth keeping and records sel
 A row in the review table that the user may select to record. An **Event** is a **Replay marker**, a **Candidate**, or a **Race start**.
 _Avoid_: Incident (as an umbrella term), moment, row
 
+**Include**:
+The review choice on an Event that decides whether a Recording run captures it. Review filters and driver selections set its default value; the reviewer can change it on the Event row.
+_Avoid_: included flag, checked row
+
 **Incident**:
 A moment iRacing recorded as an incident in the replay tape. Telemetry **Candidates** are not incidents.
 _Avoid_: Verified incident, steward finding

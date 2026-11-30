@@ -220,6 +220,12 @@ class StubWindow:
     def _rebuild_event_table(self):
         return None
 
+    def _reapply_driver_filter(self):
+        return None
+
+    def _refresh_driver_inventory(self, driver_names):
+        self.driver_inventory = {}
+
     def __init__(self):
         self.connection_status = FakeWidget()
         self.progress = FakeWidget()
