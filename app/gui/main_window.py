@@ -1174,7 +1174,24 @@ class MainWindow(QMainWindow):
         self._save_drawer_view_state()
 
     def _on_hide_excluded_toggled(self, _checked: bool) -> None:
+        """Change row visibility only; Include and every Event field stay put."""
+
+        for event in self.incidents:
+            self._apply_row_visibility(event)
         self._save_drawer_view_state()
+
+    def _apply_row_visibility(self, event: Incident) -> None:
+        """Hide one excluded Event's row only while Hide excluded is on.
+
+        Hiding uses row visibility: the Event stays in ``incidents``, keeps its
+        row and its dimmed cells, and keeps its own Include choice.
+        """
+
+        row = self._row_by_event_id.get(event.event_id)
+        if row is None:
+            return
+        hidden = self.hide_excluded_toggle.isChecked() and not event.include
+        self.table.setRowHidden(row, hidden)
 
     def _update_drivers_button(self) -> None:
         """Show how many replay drivers are currently included."""
@@ -2034,10 +2051,11 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def _on_event_include_changed(self, event: Incident, checked: bool) -> None:
-        """One row's Include edit updates its emphasis, the count and Record."""
+        """One row's Include edit updates its emphasis, visibility, count and Record."""
 
         event.include = bool(checked)
         self._apply_row_emphasis(event, event.include)
+        self._apply_row_visibility(event)
         self._update_controls()
 
     def _set_event_checkbox(self, event: Incident, checked: bool) -> None:
@@ -2049,13 +2067,15 @@ class MainWindow(QMainWindow):
             checkbox.blockSignals(True)
             checkbox.setChecked(checked)
             checkbox.blockSignals(False)
+        self._apply_row_visibility(event)
 
     def _apply_row_emphasis(self, event: Incident, included: bool) -> None:
         """Dim every cell (and the Include box) of an excluded Event's row.
 
         Re-including restores the normal per-column colors, so a Candidate's
-        Severity and an Event's Status keep their own coding. Row visibility
-        is never touched: excluded Events stay in the review table.
+        Severity and an Event's Status keep their own coding. This method only
+        changes emphasis; row visibility follows Hide excluded through
+        ``_apply_row_visibility``, and excluded Events keep their rows.
         """
 
         row = self._row_by_event_id.get(event.event_id)
@@ -2292,6 +2312,7 @@ class MainWindow(QMainWindow):
             self._updating_table = False
         self._row_by_event_id[event.event_id] = row
         self._apply_row_emphasis(event, event.include)
+        self._apply_row_visibility(event)
 
     @staticmethod
     def _severity_color(severity: str) -> QColor | None:

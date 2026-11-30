@@ -569,6 +569,100 @@ class EventTableTests(unittest.TestCase):
             bool(window.table.cellWidget(rebuilt_row, 0).property("excluded"))
         )
 
+    def test_hide_excluded_hides_only_excluded_rows_and_restores_them(self):
+        window = self.window
+        window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}
+            ],
+        })
+        included = self._marker(frame=600, time=10.0)
+        excluded = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        excluded.include = False
+        window._add_event(included)
+        window._add_event(excluded)
+        included_row = window._row_by_event_id[included.event_id]
+        excluded_row = window._row_by_event_id[excluded.event_id]
+        hide = window.findChild(QCheckBox, "hideExcludedToggle")
+        events = (included, excluded)
+        snapshot = {event.event_id: event.to_dict() for event in events}
+
+        # Every Event is listed by default; the excluded one is merely dimmed.
+        self.assertFalse(hide.isChecked())
+        self.assertFalse(window.table.isRowHidden(excluded_row))
+        self.assertFalse(window.table.isRowHidden(included_row))
+        self.assertTrue(window.table.cellWidget(excluded_row, 0).property("excluded"))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+
+        hide.setChecked(True)
+        self.assertTrue(window.table.isRowHidden(excluded_row))
+        self.assertFalse(window.table.isRowHidden(included_row))
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+        self.assertTrue(window.table.cellWidget(excluded_row, 0).property("excluded"))
+        self.assertEqual(snapshot, {event.event_id: event.to_dict() for event in events})
+
+        hide.setChecked(False)
+        self.assertFalse(window.table.isRowHidden(excluded_row))
+        self.assertFalse(window.table.isRowHidden(included_row))
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        self.assertTrue(window.record_btn.isEnabled())
+        self.assertEqual(snapshot, {event.event_id: event.to_dict() for event in events})
+
+    def test_hide_excluded_follows_include_edits_filters_and_new_events(self):
+        window = self.window
+        hide = window.findChild(QCheckBox, "hideExcludedToggle")
+        marker = self._marker(frame=600, time=10.0)
+        spin = self._hint(
+            kind="Spin", frame=660, time=11.0, car_idx=4, driver_name="Bob"
+        )
+        window._add_event(marker)
+        window._add_event(spin)
+        hide.setChecked(True)
+        spin_row = window._row_by_event_id[spin.event_id]
+
+        # A manual Include edit changes visibility without touching the row.
+        window.table.cellWidget(spin_row, 0).setChecked(False)
+        self.assertTrue(window.table.isRowHidden(spin_row))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        window.table.cellWidget(spin_row, 0).setChecked(True)
+        self.assertFalse(window.table.isRowHidden(spin_row))
+        self.assertEqual("2 of 2 Events included", window.filter_count.text())
+
+        # Retroactive filter changes and later Events follow the same rule.
+        window.chk_spin.setChecked(False)
+        self.assertTrue(window.table.isRowHidden(spin_row))
+        self.assertEqual("1 of 2 Events included", window.filter_count.text())
+        later = self._hint(
+            kind="Spin", frame=720, time=12.0, car_idx=5, driver_name="Dana"
+        )
+        window._add_event(later)
+        later_row = window._row_by_event_id[later.event_id]
+        self.assertTrue(window.table.isRowHidden(later_row))
+        self.assertFalse(window.table.isRowHidden(window._row_by_event_id[marker.event_id]))
+        self.assertEqual("1 of 3 Events included", window.filter_count.text())
+        self.assertEqual(3, window.table.rowCount())
+
+        window.chk_spin.setChecked(True)
+        self.assertFalse(window.table.isRowHidden(spin_row))
+        self.assertFalse(window.table.isRowHidden(later_row))
+        self.assertEqual("3 of 3 Events included", window.filter_count.text())
+
+        # A rebuild keeps both the rows and their visibility in step.
+        window.chk_spin.setChecked(False)
+        window._rebuild_event_table()
+        self.assertTrue(window.table.isRowHidden(window._row_by_event_id[spin.event_id]))
+        self.assertTrue(window.table.isRowHidden(window._row_by_event_id[later.event_id]))
+        self.assertFalse(window.table.isRowHidden(window._row_by_event_id[marker.event_id]))
+        self.assertEqual("1 of 3 Events included", window.filter_count.text())
+
     def test_filter_count_tracks_row_edits_and_disables_record_at_zero(self):
         window = self.window
         window._preflight_checked({
@@ -1396,6 +1490,44 @@ class EventTableTests(unittest.TestCase):
             self.assertTrue(self._event_row_is_visible(updated))
         finally:
             self.window._finish_activity("record")
+
+    def test_hide_excluded_keeps_autoscroll_off_hidden_rows(self):
+        scroll = self._show_scrollable_table()
+        hide = self.window.findChild(QCheckBox, "hideExcludedToggle")
+        hide.setChecked(True)
+        updated = self.window.incidents[7]
+        updated_row = self.window._row_by_event_id[updated.event_id]
+        self.window.table.cellWidget(updated_row, 0).setChecked(False)
+        self.assertTrue(self.window.table.isRowHidden(updated_row))
+        scroll.setValue(scroll.maximum() // 2)
+        position = scroll.value()
+
+        excluded = self._marker(
+            frame=3_300, time=55.0, car_idx=50, driver_name="Hidden add"
+        )
+        excluded.include = False
+        self.window._add_event(excluded)
+        self.assertTrue(
+            self.window.table.isRowHidden(
+                self.window._row_by_event_id[excluded.event_id]
+            )
+        )
+        self.assertEqual(position, scroll.value())
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertEqual(position, scroll.value())
+        finally:
+            self.window._finish_activity("record")
+
+        # Showing the Events again must not replay a delayed scroll jump.
+        hide.setChecked(False)
+        self.assertFalse(self.window.table.isRowHidden(updated_row))
+        self.assertEqual(position, scroll.value())
 
     def test_camera_picker_preserves_manual_group(self):
         self.window._camera_group_name = ""
