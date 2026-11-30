@@ -295,7 +295,12 @@ class MainWindow(QMainWindow):
         self.video_dir = QLineEdit(str(default_video_dir()))
         self.video_btn = QPushButton("Native video folder…")
         self.video_btn.clicked.connect(self._browse_video_dir)
-        self.auto_camera = QCheckBox("Use incident auto-shot camera")
+        self.auto_camera = QCheckBox("Use iRacing Incident auto-shot")
+        self.auto_camera.setToolTip(
+            "Controls only iRacing's Incident auto-shot bit. Recording and Jump always "
+            "focus the Event's driver car with the Incident camera group and Cam #; "
+            "this checkbox does not turn camera focus on or off."
+        )
         self.camera_group_combo = QComboBox()
         self.camera_group_combo.setEditable(True)
         self.camera_group_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)

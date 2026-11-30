@@ -491,20 +491,32 @@ class NativeRecorder(QThread):
     def _apply_camera(self, gateway: IRacingGateway, incident: Incident, index: int, total: int) -> None:
         self.status.emit(f"Clip {index}/{total}: applying iRacing camera for incident car…")
         try:
-            try:
-                gateway.set_auto_shot(False)
-            except IRacingConnectionError:
-                pass
-            gateway.set_car_camera(incident.car_idx, self.camera_group, self.camera_index)
+            gateway.set_auto_shot(self.auto_camera)
+        except IRacingConnectionError:
+            pass
+        fallback = False
+        try:
+            applied = gateway.set_car_camera(incident.car_idx, self.camera_group, self.camera_index)
+            if applied is False:
+                self.status.emit(
+                    f"Clip {index}/{total}: no iRacing car number for car index "
+                    f"{incident.car_idx}; using the configured incident camera."
+                )
+                fallback = True
         except IRacingConnectionError as auto_error:
             self.status.emit(
                 f"Clip {index}/{total}: car camera unavailable ({auto_error}); "
                 "using the configured incident camera."
             )
+            fallback = True
+        if fallback:
             try:
                 gateway.set_incident_camera(self.camera_group, self.camera_index)
-            except IRacingConnectionError:
-                pass
+            except IRacingConnectionError as incident_error:
+                self.status.emit(
+                    f"Clip {index}/{total}: configured incident camera unavailable "
+                    f"({incident_error}); continuing without a camera change."
+                )
 
     @staticmethod
     def _camera_plan(incident: Incident) -> dict | None:
@@ -822,7 +834,7 @@ class NativeRecorder(QThread):
         # iRacing's special "at incident" camera target is most reliable when
         # selected while the replay head is actually on that marker. Select it
         # there, then rewind to the requested pre-roll without changing focus.
-        if camera_plan is None and self.auto_camera and start_frame != event_frame:
+        if camera_plan is None and start_frame != event_frame:
             at_event = self._seek_and_wait(
                 gateway,
                 event_frame,
@@ -860,9 +872,9 @@ class NativeRecorder(QThread):
 
         if camera_plan is not None:
             camera_execution.update(self._apply_camera_plan_start(gateway, incident, index, total))
-        elif self.auto_camera and start_frame == event_frame:
+        elif start_frame == event_frame:
             self._apply_camera(gateway, incident, index, total)
-        if self.auto_camera and camera_plan is None:
+        if camera_plan is None:
             # Re-apply right before capture/play; iRacing can snap focus back during
             # seek/pause transitions, which caused later clips to stay on one car.
             self._apply_camera(gateway, incident, index, total)
@@ -922,7 +934,7 @@ class NativeRecorder(QThread):
                 play_start_frame = start_frame
             samples: list = []
             camera_reapply = None
-            if self.auto_camera and camera_plan is None and incident.car_idx is not None and incident.car_idx >= 0:
+            if camera_plan is None and incident.car_idx is not None and incident.car_idx >= 0:
                 def camera_reapply() -> None:
                     try:
                         gateway.set_car_camera(incident.car_idx, self.camera_group, self.camera_index)

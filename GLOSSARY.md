@@ -73,8 +73,8 @@ The switch in a **Race start**'s **Camera plan** from a fixed view to **Incident
 _Avoid_: Camera switch
 
 **Incident auto-shot**:
-iRacing's automatic shot selection, which the app enables and points at the incident's camera or car. It is part of an **Event**'s **Camera plan**.
-_Avoid_: Fixed camera
+iRacing's automatic shot selection bit, enabled by the **Use iRacing Incident auto-shot** setting. It does not decide whether the app focuses the **Event**'s driver car, which a Recording run always does. It is part of an **Event**'s **Camera plan**.
+_Avoid_: Fixed camera, master camera switch
 
 **Native-only mode**:
 A diagnostic mode that produces **Native clips** and a **Combined video** but no **Final video**.

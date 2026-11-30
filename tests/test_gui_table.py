@@ -543,6 +543,15 @@ class EventTableTests(unittest.TestCase):
         new_events = window.detector.events[first_count:]
         self.assertEqual(first_kinds, sorted(event.kind for event in new_events))
 
+    def test_auto_shot_checkbox_names_only_the_auto_shot_bit(self):
+        checkbox = self.window.auto_camera
+
+        self.assertEqual("Use iRacing Incident auto-shot", checkbox.text())
+        tooltip = checkbox.toolTip()
+        self.assertIn("Incident auto-shot", tooltip)
+        self.assertIn("car", tooltip.lower())
+        self.assertIn("camera group", tooltip.lower())
+
     def test_overlay_checkbox_and_native_only_diagnostic_label_are_clear(self):
         checkbox = self.window.overlay_enabled
         self.assertIn("Final video", checkbox.text())
