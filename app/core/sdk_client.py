@@ -633,34 +633,38 @@ class IRacingGateway:
         for entry in drivers:
             if isinstance(entry, dict):
                 raw_idx = entry.get("CarIdx", entry.get("carIdx", -1))
-                raw_num = entry.get("CarNumberRaw", entry.get("CarNumber", None))
+                number = entry.get("CarNumber", None)
+                raw_num = entry.get("CarNumberRaw", None)
             else:
                 raw_idx = getattr(entry, "CarIdx", getattr(entry, "carIdx", -1))
-                raw_num = getattr(entry, "CarNumberRaw", getattr(entry, "CarNumber", None))
+                number = getattr(entry, "CarNumber", None)
+                raw_num = getattr(entry, "CarNumberRaw", None)
             if self._as_int(raw_idx, -1) != car_idx:
                 continue
-            if raw_num is None:
-                return None
-            # Keep numeric strings as strings so pyirsdk preserves leading zeros.
-            if isinstance(raw_num, str):
-                raw_num = raw_num.strip()
-                if not raw_num:
-                    return None
-                try:
-                    int(raw_num)
-                except ValueError:
-                    return raw_num
-                return raw_num
+            # CarNumber is the dial-able value; pyirsdk pads leading zeros
+            # itself. CarNumberRaw may be a plain integer without that
+            # formatting, so it is only a fallback. Non-numeric strings must
+            # not reach pyirsdk's int conversion either.
+            if number is not None:
+                text = str(number).strip()
+                if text:
+                    try:
+                        int(text)
+                    except ValueError:
+                        pass
+                    else:
+                        return text
             try:
-                return int(raw_num)
+                raw = int(raw_num)
             except (TypeError, ValueError):
-                return str(raw_num)
+                return None
+            return raw if raw > 0 else None
         return None
 
-    def set_car_camera(self, car_idx: int | None, group: int = 1, camera: int = 0) -> None:
-        """Reselect a car-focused camera, or the plain group/camera when unknown."""
+    def set_car_camera(self, car_idx: int | None, group: int = 1, camera: int = 0) -> bool:
+        """Reselect a car-focused camera; False means the car cannot be dialled."""
 
-        self.set_camera(group=group, camera=camera, car_idx=car_idx)
+        return self.set_camera(group=group, camera=camera, car_idx=car_idx)
 
     def set_incident_auto_camera(self, group: int = 1, camera: int = 0) -> None:
         self._command(
@@ -669,20 +673,28 @@ class IRacingGateway:
         )
         self.set_incident_camera(group, camera)
 
-    def set_camera(self, group: int = 1, camera: int = 0, car_idx: int | None = None) -> None:
-        """Switch to a normal camera group, optionally focusing a car index."""
+    def set_camera(self, group: int = 1, camera: int = 0, car_idx: int | None = None) -> bool:
+        """Switch camera group, focusing a car when its number is available.
+
+        A missing car number is reported instead of broadcasting car 0: iRacing
+        accepts that broadcast but treats it as "no car", so callers can fall
+        back instead of silently losing the camera change.
+        """
 
         if car_idx is not None and car_idx >= 0:
             car_number = self._car_number_for_idx(car_idx)
-            if car_number is not None:
-                self._command(
-                    "cam_switch_num",
-                    car_number,
-                    max(1, int(group)),
-                    max(0, int(camera)),
-                )
-                return
+            if car_number is None:
+                return False
+            self._command(
+                "cam_switch_num",
+                car_number,
+                max(1, int(group)),
+                max(0, int(camera)),
+            )
+            return True
+        # No car was requested: the plain group/camera is a valid target.
         self._command("cam_switch_num", 0, max(1, int(group)), max(0, int(camera)))
+        return True
 
     def set_auto_shot_camera(
         self, group: int = 1, camera: int = 0, car_idx: int | None = None
@@ -695,8 +707,8 @@ class IRacingGateway:
         )
         if car_idx is not None and car_idx >= 0:
             try:
-                self.set_camera(group=group, camera=camera, car_idx=car_idx)
-                return
+                if self.set_camera(group=group, camera=camera, car_idx=car_idx):
+                    return
             except IRacingConnectionError:
                 pass
         # Fallback to incident camera context for backward compatibility.

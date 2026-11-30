@@ -179,6 +179,61 @@ class CameraCommandTests(unittest.TestCase):
         self.assertIn(("num", 42, 2, 1), calls)
         self.assertIn(("num", 0, 2, 1), calls)
 
+    def test_car_number_string_wins_over_raw_number_for_broadcast(self):
+        self.fake_sdk.latest.values["DriverInfo"] = {
+            "Drivers": [
+                {"CarIdx": 5, "CarNumber": "042", "CarNumberRaw": 3042},
+            ]
+        }
+
+        self.gateway.set_car_camera(5, 2, 1)
+
+        calls = self.fake_sdk.latest.calls
+        self.assertIn(("num", "042", 2, 1), calls)
+        self.assertNotIn(("num", 3042, 2, 1), calls)
+
+    def test_raw_number_is_used_only_without_a_usable_car_number(self):
+        self.fake_sdk.latest.values["DriverInfo"] = {
+            "Drivers": [
+                {"CarIdx": 5, "CarNumberRaw": 42},
+                {"CarIdx": 6, "CarNumber": "", "CarNumberRaw": 43},
+                {"CarIdx": 7, "CarNumber": "not-a-number", "CarNumberRaw": 44},
+            ]
+        }
+
+        for car_idx in (5, 6, 7):
+            self.gateway.set_car_camera(car_idx, 2, 1)
+
+        calls = self.fake_sdk.latest.calls
+        self.assertIn(("num", 42, 2, 1), calls)
+        self.assertIn(("num", 43, 2, 1), calls)
+        self.assertIn(("num", 44, 2, 1), calls)
+
+    def test_unresolved_car_numbers_never_broadcast_a_no_car_switch(self):
+        self.fake_sdk.latest.values["DriverInfo"] = {
+            "Drivers": [
+                {"CarIdx": 5, "CarNumberRaw": 0},
+                {"CarIdx": 6, "CarNumber": "ABC"},
+                {"CarIdx": 7, "CarNumber": None},
+            ]
+        }
+
+        for car_idx in (5, 6, 7, 99):
+            self.assertIs(False, self.gateway.set_car_camera(car_idx, 2, 1))
+
+        self.assertEqual([], [call for call in self.fake_sdk.latest.calls if call[0] == "num"])
+
+    def test_unresolved_number_falls_back_to_incident_camera(self):
+        self.fake_sdk.latest.values["DriverInfo"] = {
+            "Drivers": [{"CarIdx": 5, "CarNumber": "ABC"}]
+        }
+
+        self.gateway.set_auto_shot_camera(2, 1, car_idx=5)
+
+        calls = self.fake_sdk.latest.calls
+        self.assertNotIn(("num", "ABC", 2, 1), calls)
+        self.assertIn(("pos", 0xFFFD, 2, 1), calls)
+
     def test_rejected_camera_command_raises_connection_error(self):
         self.fake_sdk.latest.cam_switch_pos = lambda *args: 0
         with self.assertRaises(IRacingConnectionError):
