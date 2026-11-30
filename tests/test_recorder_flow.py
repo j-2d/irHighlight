@@ -741,6 +741,138 @@ class NativeRecorderTests(RecorderTestCase):
             self.assertEqual("Recorded", incident.recording_status)
             self.assertTrue(Path(incident.output_path).is_file())
 
+    def test_recording_focuses_the_event_car_with_auto_shot_disabled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+
+            class CameraFrameGateway(FakeGateway):
+                def __init__(self, video_dir):
+                    super().__init__(video_dir=video_dir)
+                    self.car_camera_frames: list[int] = []
+
+                def set_car_camera(self, car_idx, group, camera):
+                    self.car_camera_frames.append(self.frame)
+                    return super().set_car_camera(car_idx, group, camera)
+
+            gateway = CameraFrameGateway(video_dir)
+            incident = make_incident(600)
+            incident.car_idx = 5
+            recorder = NativeRecorder(
+                [incident], pre_roll=2.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                auto_camera=False, camera_group=2, camera_index=3,
+            )
+            statuses = []
+            recorder.status.connect(statuses.append)
+
+            recorder.run()
+
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertIn(("set_auto_shot", False), gateway.calls)
+            self.assertIn(("car_camera", 5, 2, 3), gateway.calls)
+            self.assertIn(600, gateway.car_camera_frames)
+            self.assertTrue(any("applying iRacing camera" in line for line in statuses))
+
+    def test_auto_shot_setting_enables_only_the_auto_shot_bit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gateway = FakeGateway(video_dir=root / "videos")
+            incident = make_incident(600)
+            incident.car_idx = 5
+            recorder = NativeRecorder(
+                [incident], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, auto_camera=True,
+                camera_group=2, camera_index=3,
+            )
+
+            recorder.run()
+
+            self.assertIn(("set_auto_shot", True), gateway.calls)
+            self.assertIn(("car_camera", 5, 2, 3), gateway.calls)
+            self.assertEqual("Recorded", incident.recording_status)
+
+    def test_unresolved_car_number_uses_incident_camera_at_the_event_frame(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_dir = root / "videos"
+
+            class UnresolvedCarGateway(FakeGateway):
+                def __init__(self, video_dir):
+                    super().__init__(video_dir=video_dir)
+                    self.incident_camera_frames: list[int] = []
+
+                def set_car_camera(self, car_idx, group, camera):
+                    self.calls.append(("car_camera", car_idx, group, camera))
+                    return False
+
+                def set_incident_camera(self, group, camera):
+                    self.incident_camera_frames.append(self.frame)
+                    super().set_incident_camera(group, camera)
+
+            gateway = UnresolvedCarGateway(video_dir)
+            incident = make_incident(600)
+            incident.car_idx = 5
+            recorder = NativeRecorder(
+                [incident], pre_roll=2.0, post_roll=0.0,
+                output_dir=str(root / "output"), video_dir=str(video_dir),
+                settle_seconds=0.0, gateway_factory=lambda: gateway,
+                auto_camera=False, camera_group=2, camera_index=3,
+            )
+            statuses = []
+            errors = []
+            recorder.status.connect(statuses.append)
+            recorder.error.connect(errors.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertIn(("camera", 2, 3), gateway.calls)
+            self.assertIn(600, gateway.incident_camera_frames)
+            self.assertTrue(any(
+                "car index 5" in line and "incident camera" in line.lower()
+                for line in statuses
+            ), statuses)
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertTrue(Path(incident.output_path).is_file())
+
+    def test_rejected_camera_group_is_logged_without_failing_the_clip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            class RejectingCameraGateway(FakeGateway):
+                def set_car_camera(self, car_idx, group, camera):
+                    raise IRacingConnectionError("camera group rejected")
+
+                def set_incident_camera(self, group, camera):
+                    raise IRacingConnectionError("incident camera rejected")
+
+            gateway = RejectingCameraGateway(video_dir=root / "videos")
+            incident = make_incident(600)
+            incident.car_idx = 5
+            recorder = NativeRecorder(
+                [incident], 0.0, 0.0, str(root / "output"),
+                video_dir=str(root / "videos"), settle_seconds=0.0,
+                gateway_factory=lambda: gateway, auto_camera=False,
+                camera_group=2, camera_index=3,
+            )
+            statuses = []
+            errors = []
+            recorder.status.connect(statuses.append)
+            recorder.error.connect(errors.append)
+
+            recorder.run()
+
+            self.assertEqual([], errors)
+            self.assertTrue(any("car camera unavailable" in line and "camera group rejected" in line
+                                for line in statuses), statuses)
+            self.assertTrue(any("incident camera" in line and "incident camera rejected" in line
+                                for line in statuses), statuses)
+            self.assertEqual("Recorded", incident.recording_status)
+            self.assertTrue(Path(incident.output_path).is_file())
+
     def test_event_without_a_frame_uses_the_legacy_approximate_frame(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1798,15 +1930,20 @@ class OverlayRecorderTests(RecorderTestCase):
                     self.camera_calls.append(("car", car_idx, group, camera))
 
             gateway = NoCameraValuesGateway(root / "videos")
+            incident = make_incident(600)
+            incident.car_idx = 7
             recorder = NativeRecorder(
-                [make_incident(600)], 0.0, 0.0, str(root / "output"),
+                [incident], 0.0, 0.0, str(root / "output"),
                 video_dir=str(root / "videos"), settle_seconds=0.0,
                 gateway_factory=lambda: gateway, auto_camera=False,
             )
             recorder.run()
 
-            self.assertEqual([], gateway.camera_calls)
-            self.assertNotIn(("car", None, 1, 0), gateway.calls)
+            # The Event car is still focused with auto-shot off, but no
+            # snapshot exists to restore when the run finishes.
+            self.assertIn(("car", 7, 1, 0), gateway.camera_calls)
+            self.assertNotIn(("state", 0), gateway.camera_calls)
+            self.assertNotIn(("car", None, 1, 0), gateway.camera_calls)
 
     def test_single_clip_combine_uses_the_render_hook(self):
         with tempfile.TemporaryDirectory() as temporary:
