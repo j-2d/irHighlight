@@ -3199,5 +3199,343 @@ class DriverInventoryTests(unittest.TestCase):
         self.assertTrue(all(control.isEnabled() for control in controls))
 
 
+class DriverInclusionTests(unittest.TestCase):
+    """Offscreen GUI tests for the shared inclusion predicate (ticket #58)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    class _FakeSDK:
+        """The existing fake SDK gateway: driver names come from iRacing's SDK."""
+
+        latest = None
+
+        def __init__(self):
+            type(self).latest = self
+            self.is_connected = True
+
+        def startup(self):
+            return True
+
+        def shutdown(self):
+            return None
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+    def setUp(self):
+        type(self)._FakeSDK.values = {
+            "ReplayFrameNum": 120,
+            "ReplayFrameNumEnd": 480,
+            "ReplaySessionNum": 2,
+            "DriverInfo": {
+                "Drivers": [
+                    {"CarIdx": 0, "UserName": "Alice"},
+                    {"CarIdx": 3, "DisplayName": "Bob"},
+                    {"CarIdx": 7, "UserName": "Carol"},
+                ]
+            },
+        }
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        appdata_patch = patch.dict(os.environ, {"APPDATA": self._tmp.name})
+        appdata_patch.start()
+        self.addCleanup(appdata_patch.stop)
+        gateway = IRacingGateway(
+            sdk_factory=self._FakeSDK, irsdk_module=SimpleNamespace()
+        )
+        gateway_patch = patch.object(
+            main_window_module, "IRacingGateway", return_value=gateway
+        )
+        gateway_patch.start()
+        self.addCleanup(gateway_patch.stop)
+        self.window = self._make_window()
+        self.window._preflight_checked(self._report())
+
+    @staticmethod
+    def _report():
+        return {
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}
+            ],
+        }
+
+    def _make_window(self):
+        """Construct a window without starting preflight (settings already seeded)."""
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        return window
+
+    def _driver_box(self, name, window=None):
+        window = window or self.window
+        return next(
+            box for box in window.findChildren(QCheckBox, "driverOption")
+            if box.text() == name
+        )
+
+    def _scan_events(self, events, window=None):
+        """Drive discovery through the fake replay-marker scanner GUI seam."""
+
+        window = window or self.window
+        scanners = []
+
+        def scan_factory(*args, **kwargs):
+            scanner = _FakeReplayMarkerScan(*args, **kwargs)
+            scanners.append(scanner)
+            return scanner
+
+        with patch.object(main_window_module, "ReplayMarkerScan", scan_factory):
+            window._start_official_scan()
+            for event in events:
+                scanners[0].marker_found.emit(event)
+            scanners[0].completed.emit(ReplayMarkerScanResult(STOP_END_OF_TAPE, (2,)))
+        return scanners[0]
+
+    @staticmethod
+    def _multi_driver_event(**overrides):
+        values = dict(
+            time=10.0, frame=600, session_num=2,
+            car_idx=0, car_idx_b=3, driver_name="Alice",
+            driver_names=["Alice", "Bob"],
+        )
+        values.update(overrides)
+        return EventTableTests._marker(**values)
+
+    @staticmethod
+    def _race_start_event(**overrides):
+        values = dict(
+            time=1.0, frame=100, session_num=2, kind="Race start",
+            source="Race start detector", car_idx=None, driver_name="",
+        )
+        values.update(overrides)
+        return EventTableTests._marker(**values)
+
+    def test_multi_driver_event_included_while_any_driver_selected(self):
+        window = self.window
+        multi = self._multi_driver_event()
+        race_start = self._race_start_event()
+        driverless = EventTableTests._marker(
+            frame=300, time=3.0, session_num=2, car_idx=None, driver_name=""
+        )
+        self._scan_events([race_start, driverless, multi])
+        self.assertEqual(3, window.table.rowCount())
+
+        self._driver_box("Bob").setChecked(False)
+        self.assertTrue(multi.include)
+        self.assertTrue(window.table.cellWidget(
+            window._row_by_event_id[multi.event_id], 0
+        ).isChecked())
+
+        self._driver_box("Alice").setChecked(False)
+        multi_row = window._row_by_event_id[multi.event_id]
+        self.assertFalse(multi.include)
+        self.assertFalse(window.table.cellWidget(multi_row, 0).isChecked())
+        self.assertTrue(window.table.cellWidget(multi_row, 0).property("excluded"))
+        self.assertFalse(window.table.isRowHidden(multi_row))
+        self.assertEqual(3, window.table.rowCount())
+        self.assertEqual("2 of 3 Events included", window.filter_count.text())
+
+        for driverless_event in (race_start, driverless):
+            with self.subTest(event=driverless_event.kind):
+                row = window._row_by_event_id[driverless_event.event_id]
+                self.assertTrue(driverless_event.include)
+                self.assertTrue(window.table.cellWidget(row, 0).isChecked())
+                self.assertFalse(window.table.cellWidget(row, 0).property("excluded"))
+                self.assertFalse(window.table.isRowHidden(row))
+
+    def test_event_type_and_driver_filters_combine_with_and(self):
+        window = self.window
+        self._driver_box("Bob").setChecked(False)
+        event = self._multi_driver_event()
+        self._scan_events([event])
+        row = window._row_by_event_id[event.event_id]
+
+        def state():
+            checkbox = window.table.cellWidget(row, 0)
+            return (
+                event.include,
+                checkbox.isChecked(),
+                bool(checkbox.property("excluded")),
+            )
+
+        self.assertEqual((True, True, False), state())  # Alice is still selected
+
+        window.chk_marker.setChecked(False)
+        self.assertEqual((False, False, True), state())
+        window.chk_marker.setChecked(True)
+        self.assertEqual((True, True, False), state())
+
+        self._driver_box("Alice").setChecked(False)
+        self.assertEqual((False, False, True), state())
+        window.chk_marker.setChecked(False)
+        window.chk_marker.setChecked(True)
+        self.assertEqual((False, False, True), state())  # type ON cannot revive it
+
+        self._driver_box("Alice").setChecked(True)
+        self.assertEqual((True, True, False), state())
+        window.chk_marker.setChecked(False)
+        self.assertEqual((False, False, True), state())
+        window.chk_marker.setChecked(True)
+        self.assertEqual((True, True, False), state())
+
+    def test_new_events_inherit_current_driver_selection(self):
+        window = self.window
+        first = self._multi_driver_event()
+        self._scan_events([first])
+        self.assertTrue(first.include)
+
+        self._driver_box("Alice").setChecked(False)
+        self._driver_box("Bob").setChecked(False)
+        self.assertFalse(first.include)
+
+        later = self._multi_driver_event(frame=700, time=11.0)
+        self._scan_events([later])
+        self.assertFalse(later.include)
+        row = window._row_by_event_id[later.event_id]
+        checkbox = window.table.cellWidget(row, 0)
+        self.assertFalse(checkbox.isChecked())
+        self.assertTrue(checkbox.property("excluded"))
+        self.assertFalse(window.table.isRowHidden(row))
+        self.assertEqual(2, window.table.rowCount())
+        self.assertEqual("0 of 2 Events included", window.filter_count.text())
+
+        # A driverless Event discovered after the exclusions is governed by
+        # its Event type alone.
+        race_start = self._race_start_event(frame=800, time=12.0)
+        self._scan_events([race_start])
+        self.assertTrue(race_start.include)
+        self.assertEqual("1 of 3 Events included", window.filter_count.text())
+
+    def test_driver_toggle_changes_only_include_emphasis_and_record_gating(self):
+        window = self.window
+        event = self._multi_driver_event()
+        self._scan_events([event])
+        row = window._row_by_event_id[event.event_id]
+        # User-owned Drivers edit: the editable cell is never a driver key.
+        window.table.item(row, 3).setText("Alice, Bob, Carol")
+        self.assertTrue(event.drivers_edited)
+        event.recording_status = "Recorded"
+        window._refresh_event_row(event)
+        identity = event.event_id
+        provenance = event.provenance
+        severity = event.severity
+        status = event.recording_status
+
+        self._driver_box("Bob").setChecked(False)
+        self.assertTrue(event.include)  # Alice is still selected
+        self._driver_box("Alice").setChecked(False)
+        self.assertFalse(event.include)
+        checkbox = window.table.cellWidget(row, 0)
+        self.assertFalse(checkbox.isChecked())
+        self.assertTrue(checkbox.property("excluded"))
+        self.assertFalse(window.table.isRowHidden(row))
+        self.assertEqual(1, window.table.rowCount())
+
+        self.assertEqual(identity, event.event_id)
+        self.assertEqual(0, event.car_idx)
+        self.assertEqual(3, event.car_idx_b)
+        self.assertEqual(["Alice", "Bob", "Carol"], event.driver_names)
+        self.assertEqual("Alice, Bob, Carol", window.table.item(row, 3).text())
+        self.assertTrue(event.drivers_edited)
+        self.assertEqual(provenance, event.provenance)
+        self.assertEqual(severity, event.severity)
+        self.assertEqual(status, event.recording_status)
+        self.assertEqual("Recorded", window.table.item(row, 8).text())
+        self.assertEqual("0 of 1 Events included", window.filter_count.text())
+        self.assertFalse(window.record_btn.isEnabled())
+
+        self._driver_box("Alice").setChecked(True)
+        self.assertTrue(event.include)
+        self.assertTrue(window.record_btn.isEnabled())
+        recorder_calls = []
+
+        class CapturingRecorder(_FakeRecorder):
+            def __init__(self, events, *args, **kwargs):
+                recorder_calls.append(events)
+                super().__init__(*args, **kwargs)
+
+        with patch.object(main_window_module, "NativeRecorder", CapturingRecorder):
+            window._start_recording()
+        try:
+            self.assertEqual([event], recorder_calls[0])
+        finally:
+            window._finish_activity("record")
+
+    def test_exclusions_persist_and_restore_in_a_fresh_window(self):
+        window = self.window
+        self._driver_box("Bob").setChecked(False)
+        self._driver_box("Alice").setChecked(False)
+        self.assertEqual([
+            {"car_idx": 0, "driver_name": "Alice"},
+            {"car_idx": 3, "driver_name": "Bob"},
+        ], SettingsStore().load().excluded_drivers)
+
+        fresh = self._make_window()
+        fresh._preflight_checked(self._report())
+        options = {
+            box.text(): box
+            for box in fresh.findChildren(QCheckBox, "driverOption")
+        }
+        self.assertFalse(options["Alice"].isChecked())
+        self.assertFalse(options["Bob"].isChecked())
+        self.assertTrue(options["Carol"].isChecked())
+        self.assertEqual(
+            "Drivers (1 of 3 included)",
+            fresh.findChild(QToolButton, "driversToggle").text(),
+        )
+
+        multi = self._multi_driver_event()
+        race_start = self._race_start_event()
+        self._scan_events([race_start, multi], window=fresh)
+        self.assertFalse(multi.include)
+        self.assertTrue(race_start.include)
+        self.assertEqual("1 of 2 Events included", fresh.filter_count.text())
+
+    def test_toggling_one_driver_keeps_saved_exclusions_absent_from_replay(self):
+        SettingsStore().save(AppSettings(excluded_drivers=[
+            {"car_idx": 3, "driver_name": "Bob"},
+            # Zed belongs to another replay; its saved exclusion must survive.
+            {"car_idx": 99, "driver_name": "Zed"},
+        ]))
+        window = self._make_window()
+        window._preflight_checked(self._report())
+        self.assertFalse(self._driver_box("Bob", window).isChecked())
+
+        self._driver_box("Carol", window).setChecked(False)
+        exclusions = SettingsStore().load().excluded_drivers
+        for excluded in (
+            {"car_idx": 3, "driver_name": "Bob"},
+            {"car_idx": 7, "driver_name": "Carol"},
+            {"car_idx": 99, "driver_name": "Zed"},
+        ):
+            with self.subTest(excluded=excluded):
+                self.assertIn(excluded, exclusions)
+
+    def test_driver_options_are_locked_during_a_recording_run(self):
+        window = self.window
+        self._scan_events([self._multi_driver_event()])
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            window._start_recording()
+        try:
+            alice = self._driver_box("Alice")
+            self.assertFalse(alice.isEnabled())
+            saved_before = SettingsStore().load().excluded_drivers
+
+            # Even a programmatic change cannot rewrite inclusion mid-run.
+            alice.setChecked(False)
+            self.assertTrue(window.driver_inventory[(0, "Alice")])
+            self.assertEqual(1, sum(event.include for event in window.incidents))
+            self.assertEqual(saved_before, SettingsStore().load().excluded_drivers)
+        finally:
+            window._finish_activity("record")
+
+
 if __name__ == "__main__":
     unittest.main()
