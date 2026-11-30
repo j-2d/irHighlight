@@ -667,6 +667,14 @@ class NativeRecorder(QThread):
                 "the Intro will use a plain title sequence."
             )
             return None
+        if not self.overlay_enabled:
+            # The saved B-roll preference stays intact for later overlay runs;
+            # native-only runs have no Final video for the footage to feed.
+            self.status.emit(
+                "B-roll skipped: Native-only mode produces no Final video, "
+                "so no B-roll pass is recorded."
+            )
+            return None
         self.broll_path = None
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.status.emit("Recording B-roll intro footage with the configured replay camera…")
