@@ -119,6 +119,28 @@ class _FakeReplayMarkerScan:
         return False
 
 
+class _FakeRecorder:
+    """Recorder double whose event_done signal can be driven by a test."""
+
+    def __init__(self, *args, **kwargs):
+        self.status = _GuiSignal()
+        self.progress = _GuiSignal()
+        self.event_done = _GuiSignal()
+        self.error = _GuiSignal()
+        self.done = _GuiSignal()
+        self.cancelled = _GuiSignal()
+        self.finished = _GuiSignal()
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
+
+    def isRunning(self):
+        return False
+
+
 class _StoppableWorker:
     """Worker double that stays running after a stop request."""
 
@@ -995,6 +1017,176 @@ class EventTableTests(unittest.TestCase):
         self.assertTrue(self.window.table.cellWidget(2, 0).isChecked())
         self.assertEqual(1, self.window._row_by_event_id[tied_marker.event_id])
         self.assertEqual(2, self.window._row_by_event_id[later.event_id])
+
+    def _show_scrollable_table(self, count=14):
+        """Show the real table with enough Events to make scrolling possible."""
+
+        for index in range(count):
+            self.window._add_event(self._marker(
+                frame=600 + index * 600,
+                time=10.0 + index * 10.0,
+                car_idx=3 + index,
+                driver_name=f"Driver {index}",
+            ))
+        self.window.resize(1200, 600)
+        self.window.show()
+        self.app.processEvents()
+        self.app.processEvents()
+        scroll = self.window.table.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        return scroll
+
+    def _event_row_is_visible(self, event):
+        row = self.window._row_by_event_id[event.event_id]
+        index = self.window.table.model().index(row, 1)
+        rect = self.window.table.visualRect(index)
+        return rect.intersects(self.window.table.viewport().rect())
+
+    def _review_values(self, event):
+        """Include and all review-owned cells that activity must not rewrite."""
+
+        row = self.window._row_by_event_id[event.event_id]
+        return (
+            self.window.table.cellWidget(row, 0).isChecked(),
+            tuple(
+                self.window.table.item(row, column).text()
+                for column in range(1, 8)
+            ),
+        )
+
+    def test_autoscroll_new_replay_marker_at_start_of_sorted_table(self):
+        scroll = self._show_scrollable_table()
+        scroll.setValue(scroll.maximum())
+
+        early = self._marker(frame=60, time=1.0, car_idx=50, driver_name="Early")
+        self.window._add_event(early)
+
+        self.assertEqual(0, self.window._row_by_event_id[early.event_id])
+        self.assertTrue(self._event_row_is_visible(early))
+        self.assertEqual(0, scroll.value())
+
+    def test_autoscroll_new_event_in_middle_of_sorted_table(self):
+        scroll = self._show_scrollable_table()
+        scroll.setValue(scroll.maximum())
+
+        middle = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Middle")
+        self.window._add_event(middle)
+
+        row = self.window._row_by_event_id[middle.event_id]
+        self.assertEqual(5, row)
+        self.assertTrue(self._event_row_is_visible(middle))
+        self.assertLess(scroll.value(), scroll.maximum())
+
+    def test_autoscroll_new_event_at_end_of_sorted_table(self):
+        scroll = self._show_scrollable_table()
+        scroll.setValue(0)
+
+        latest = self._marker(frame=9_000, time=150.0, car_idx=50, driver_name="Latest")
+        self.window._add_event(latest)
+
+        row = self.window._row_by_event_id[latest.event_id]
+        self.assertEqual(self.window.table.rowCount() - 1, row)
+        self.assertTrue(self._event_row_is_visible(latest))
+        self.assertEqual(scroll.maximum(), scroll.value())
+
+    def test_autoscroll_rapid_additions_end_on_most_recent_event(self):
+        self._show_scrollable_table()
+        scroll = self.window.table.verticalScrollBar()
+        scroll.setValue(0)
+
+        late = self._marker(frame=9_000, time=150.0, car_idx=50, driver_name="Late")
+        early = self._marker(frame=60, time=1.0, car_idx=51, driver_name="Early")
+        middle = self._marker(frame=3_300, time=55.0, car_idx=52, driver_name="Middle")
+        for event in (late, early, middle):
+            self.window._add_event(event)
+
+        self.assertTrue(self._event_row_is_visible(middle))
+        self.assertFalse(self._event_row_is_visible(early))
+        self.assertFalse(self._event_row_is_visible(late))
+
+    def test_autoscroll_follows_each_discovery_kind(self):
+        self._show_scrollable_table()
+        race_start = Incident(
+            time=55.0,
+            frame=3_300,
+            session_num=0,
+            car_idx=None,
+            kind="Race start",
+            severity="Info",
+            description="Race start",
+            source="Race start detector",
+        )
+        kinds = [
+            self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Marker"),
+            self._hint(frame=3_300, time=55.0, car_idx=51, driver_name="Candidate"),
+            race_start,
+        ]
+        scroll = self.window.table.verticalScrollBar()
+
+        for event in kinds:
+            with self.subTest(kind=event.kind):
+                scroll.setValue(0)
+                self.window._add_event(event)
+                self.assertTrue(self._event_row_is_visible(event))
+
+    def test_autoscroll_rapid_status_updates_end_on_most_recent_event(self):
+        scroll = self._show_scrollable_table()
+        events = list(self.window.incidents)
+        first, middle, latest = events[1], events[7], events[-2]
+        # A reviewer-owned Include choice and driver edit must survive scrolling.
+        self.window.table.cellWidget(self.window._row_by_event_id[first.event_id], 0).setChecked(False)
+        self.window.table.item(self.window._row_by_event_id[first.event_id], 3).setText("Edited driver")
+        before = {event.event_id: self._review_values(event) for event in (first, middle, latest)}
+        scroll.setValue(0)
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            recorder = self.window.recorder
+            for event, status in (
+                (first, "Recorded"),
+                (middle, "Recorded (partial)"),
+                (latest, "No native file detected"),
+            ):
+                event.recording_status = status
+                recorder.event_done.emit(event)
+
+            self.assertTrue(self._event_row_is_visible(latest))
+            self.assertFalse(self._event_row_is_visible(first))
+            for event in (first, middle, latest):
+                with self.subTest(event=event.event_id):
+                    self.assertEqual(before[event.event_id], self._review_values(event))
+            self.assertEqual("Recorded", self.window.table.item(
+                self.window._row_by_event_id[first.event_id], 8).text())
+            self.assertEqual("Recorded (partial)", self.window.table.item(
+                self.window._row_by_event_id[middle.event_id], 8).text())
+            self.assertEqual("No native file detected", self.window.table.item(
+                self.window._row_by_event_id[latest.event_id], 8).text())
+        finally:
+            self.window._finish_activity("record")
+
+    def test_autoscroll_later_activity_wins_between_additions_and_status_updates(self):
+        self._show_scrollable_table()
+        events = list(self.window.incidents)
+        updated = events[2]
+        scroll = self.window.table.verticalScrollBar()
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            recorder = self.window.recorder
+            added = self._marker(frame=9_000, time=150.0, car_idx=50, driver_name="Later add")
+            self.window._add_event(added)
+            self.assertTrue(self._event_row_is_visible(added))
+
+            updated.recording_status = "Stopped"
+            recorder.event_done.emit(updated)
+            self.assertTrue(self._event_row_is_visible(updated))
+            self.assertFalse(self._event_row_is_visible(added))
+        finally:
+            self.window._finish_activity("record")
 
     def test_camera_picker_preserves_manual_group(self):
         self.window._camera_group_name = ""

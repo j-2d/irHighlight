@@ -1841,6 +1841,17 @@ class MainWindow(QMainWindow):
             if self.table.item(index, 1) is not None
         }
         self._update_controls()
+        self._follow_event_activity(event)
+
+    def _follow_event_activity(self, event: Incident) -> None:
+        """Bring the latest Event activity into view without changing its data."""
+
+        row = self._row_by_event_id.get(event.event_id)
+        if row is None:
+            return
+        item = self.table.item(row, 1)
+        if item is not None:
+            self.table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def _insert_event_row(self, row: int, event: Incident) -> None:
         checkbox = QCheckBox()
@@ -1934,6 +1945,7 @@ class MainWindow(QMainWindow):
             item.setText(event.recording_status)
         self._set_event_checkbox(event, event.include)
         self._apply_row_emphasis(event, event.include)
+        self._follow_event_activity(event)
 
     def _selected_event(self) -> Incident | None:
         row = self.table.currentRow()
