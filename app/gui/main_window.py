@@ -273,9 +273,12 @@ class MainWindow(QMainWindow):
         self.record_btn.clicked.connect(self._start_recording)
         self.stop_btn = QPushButton("Stop safely")
         self.stop_btn.clicked.connect(self._stop_all)
+        self.clear_events_btn = QPushButton("Clear event table")
+        self.clear_events_btn.clicked.connect(self._on_clear_events)
         action_grid.addWidget(self.jump_btn, 0, 0)
         action_grid.addWidget(self.record_btn, 0, 1)
         action_grid.addWidget(self.stop_btn, 1, 0, 1, 2)
+        action_grid.addWidget(self.clear_events_btn, 2, 0, 1, 2)
         controls_layout.addWidget(action_host)
         settings_grid.addWidget(controls, 0, 0)
 
@@ -1471,14 +1474,27 @@ class MainWindow(QMainWindow):
         self._update_controls()
         self._show_error(message)
 
+    def _on_clear_events(self) -> None:
+        if self._activity:
+            return
+        count = len(self.incidents)
+        self._clear_events()
+        self._log(f"Cleared {count} Event{'s' if count != 1 else ''} from the review table.")
+
     def _clear_events(self) -> None:
-        self.detector = self._new_detector()
-        self.incidents.clear()
-        self._events_by_id.clear()
-        self._row_by_event_id.clear()
-        self.table.setRowCount(0)
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
+        previous_guard = self._updating_table
+        self._updating_table = True
+        try:
+            self.detector = self._new_detector()
+            self.incidents.clear()
+            self._events_by_id.clear()
+            self._row_by_event_id.clear()
+            self.table.setRowCount(0)
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+        finally:
+            self._updating_table = previous_guard
+        self._update_controls()
 
     def _rebuild_event_table(self) -> None:
         self._updating_table = True
@@ -2196,6 +2212,7 @@ class MainWindow(QMainWindow):
         self.refresh_cameras_btn.setEnabled(not busy and ready)
         self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
         self.record_btn.setEnabled(not busy and ready and has_included_events)
+        self.clear_events_btn.setEnabled(not busy and bool(self.incidents))
         # Stop safely applies to whichever operation is active, not just recording.
         self.stop_btn.setEnabled(busy)
 
