@@ -561,7 +561,8 @@ class IRacingGateway:
     def next_session(self) -> None:
         self._command(
             "replay_search",
-            self._constant("RpySrchMode", "next_session", 7),
+            # pyirsdk's RpySrchMode.next_session is 3; 7 is next_frame.
+            self._constant("RpySrchMode", "next_session", 3),
         )
 
     def set_incident_camera(self, group: int = 1, camera: int = 0) -> None:
@@ -1064,7 +1065,9 @@ class SDKScanner(QThread):
                         self.status.emit(f"Starting telemetry scan at session S{start_session_num}.")
                     else:
                         self.status.emit(
-                            f"Could not jump exactly to session S{start_session_num}; scanning from current replay position with session filter."
+                            f"Could not reach the first selected session S{start_session_num}; "
+                            "unselected sessions will be ignored. Scanning from the current "
+                            "replay position with the session filter."
                         )
                     # Already positioned by next_session hops; avoid an extra absolute
                     # seek which can jump to an unexpected replay position on some tapes.
@@ -1093,9 +1096,19 @@ class SDKScanner(QThread):
                 if self.selected_session_nums is None or sample.replay_session_num in self.selected_session_nums:
                     self.sample_ready.emit(sample)
 
-                if sample.frame_end > 0 and sample.frame >= sample.frame_end - 1:
-                    self.status.emit("Reached end of replay.")
-                    break
+                # frame_end is FRAMES REMAINING, not an absolute end frame, so a
+                # late session (e.g. S4 at frame 45000 with 240 left) must not be
+                # mistaken for the end of the tape. Both 0 and 1 are terminal
+                # remaining counts: iRacing can report 1 at the terminal/live-edge
+                # frame. Only two consecutive terminal polls mean the play head
+                # is at the end.
+                if sample.frame_end <= 1 and sample.frame > 0:
+                    zero_end_polls += 1
+                    if zero_end_polls >= 2:
+                        self.status.emit("Reached end of replay.")
+                        break
+                else:
+                    zero_end_polls = 0
                 if last_frame is not None and sample.frame == last_frame:
                     no_progress += 1
                 else:
