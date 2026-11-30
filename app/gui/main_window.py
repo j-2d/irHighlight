@@ -2245,12 +2245,12 @@ class MainWindow(QMainWindow):
         self._follow_event_activity(event)
 
     def _follow_event_activity(self, event: Incident) -> None:
-        """Bring the latest Event activity into view without changing its data."""
+        """Bring the latest visible Event activity into view without changing its data."""
 
         if not self.chk_autoscroll.isChecked():
             return
         row = self._row_by_event_id.get(event.event_id)
-        if row is None:
+        if row is None or self.table.isRowHidden(row):
             return
         item = self.table.item(row, 1)
         if item is not None:
