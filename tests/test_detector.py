@@ -123,8 +123,6 @@ class IncidentDetectorTests(unittest.TestCase):
     def test_dynamic_candidate_rules(self):
         cases = [
             ("Spin", {"yaw_rate": 1.4}, "Medium", "High yaw rate"),
-            ("Possible crash", {"lat_accel": 30.0}, "High", "Acceleration spike"),
-            ("Possible crash", {"long_accel": -30.0}, "High", "Acceleration spike"),
         ]
         for kind, overrides, severity, description in cases:
             with self.subTest(kind=kind, overrides=overrides):
@@ -141,6 +139,16 @@ class IncidentDetectorTests(unittest.TestCase):
                 self.assertEqual("Telemetry heuristic", events[0].source)
                 self.assertEqual(3, events[0].car_idx)
                 self.assertIn(description, events[0].description)
+
+        # Extreme lateral or longitudinal acceleration is no longer a Candidate.
+        for overrides in ({"lat_accel": 30.0}, {"long_accel": -30.0}):
+            with self.subTest(overrides=overrides):
+                detector = IncidentDetector()
+                detector.feed(sample())
+                events = detector.feed(
+                    sample(replay_time=11.0, frame=660, **overrides)
+                )
+                self.assertEqual([], events)
 
     def test_near_miss_gap_handling(self):
         cases = [
@@ -167,15 +175,22 @@ class IncidentDetectorTests(unittest.TestCase):
     def test_cooldown_suppresses_repeat_candidates(self):
         detector = IncidentDetector()
         detector.feed(sample())
-        detector.feed(sample(replay_time=11.0, frame=660, lat_accel=30.0))
+        detector.feed(sample(replay_time=11.0, frame=660, yaw_rate=1.4))
+        self.assertEqual(1, len(detector.events))
 
-        # Inside the eight-second cooldown the second spike is suppressed.
-        events = detector.feed(sample(replay_time=14.0, frame=840, lat_accel=30.0))
-        self.assertEqual(1, len(events))
-        # Once it expires the same rule can fire again.
-        events = detector.feed(sample(replay_time=20.0, frame=1_200, lat_accel=30.0))
+        # A high-g sample produces no Candidate at all, and a second
+        # qualifying Spin sample inside the twelve-second cooldown is suppressed.
+        detector.feed(sample(replay_time=12.0, frame=720, lat_accel=30.0))
+        self.assertEqual(1, len(detector.events))
+        detector.feed(sample(replay_time=14.0, frame=840, yaw_rate=1.4))
+        self.assertEqual(1, len(detector.events))
+        detector.feed(sample(replay_time=23.0, frame=1_380, long_accel=-30.0))
+        self.assertEqual(1, len(detector.events))
+
+        # Once the cooldown expires the same rule can fire again.
+        events = detector.feed(sample(replay_time=24.0, frame=1_440, yaw_rate=1.4))
         self.assertEqual(2, len(events))
-        self.assertEqual([11.0, 20.0], [event.time for event in events])
+        self.assertEqual([11.0, 24.0], [event.time for event in events])
 
     def test_offtrack_after_a_shorter_previous_surface_list(self):
         detector = IncidentDetector()
@@ -208,22 +223,19 @@ class IncidentDetectorTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            ["Player incident count", "Off-track", "Spin", "Possible crash",
-             "Near-miss candidate"],
+            ["Player incident count", "Off-track", "Spin", "Near-miss candidate"],
             [event.kind for event in events],
         )
-        self.assertEqual([3, 0, 3, 3, 0], [event.car_idx for event in events])
+        self.assertEqual([3, 0, 3, 0], [event.car_idx for event in events])
 
     def test_each_candidate_threshold_suppresses_only_its_own_kind(self):
         all_kinds = {
-            "Player incident count", "Off-track", "Spin", "Possible crash",
-            "Near-miss candidate",
+            "Player incident count", "Off-track", "Spin", "Near-miss candidate",
         }
         cases = [
             ("Player incident count", {"player_incident": 3}),
             ("Off-track", {"offtrack": 2}),
             ("Spin", {"spin": 1.5}),
-            ("Possible crash", {"crash": 4.0}),
             ("Near-miss candidate", {"near_miss": 0.00005}),
         ]
         for kind, thresholds in cases:
@@ -243,7 +255,7 @@ class IncidentDetectorTests(unittest.TestCase):
                     )
                 )
 
-                self.assertEqual(4, len(events))
+                self.assertEqual(3, len(events))
                 self.assertEqual(all_kinds - {kind}, {event.kind for event in events})
                 self.assertTrue(
                     all(event.provenance == PROVENANCE_CANDIDATE for event in events)

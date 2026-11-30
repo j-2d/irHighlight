@@ -580,7 +580,6 @@ class MainWindow(QMainWindow):
         self.chk_marker = QCheckBox("Replay markers")
         self.chk_player_incident = QCheckBox("Player incident count")
         self.chk_spin = QCheckBox("Spin")
-        self.chk_crash = QCheckBox("Possible crash")
         self.chk_offtrack = QCheckBox("Off-track")
         self.chk_nearmiss = QCheckBox("Near-miss candidate")
         self.filter_checkboxes = {
@@ -588,7 +587,6 @@ class MainWindow(QMainWindow):
             "replay_marker": self.chk_marker,
             "player_incident": self.chk_player_incident,
             "spin": self.chk_spin,
-            "crash": self.chk_crash,
             "offtrack": self.chk_offtrack,
             "near_miss": self.chk_nearmiss,
         }
@@ -644,12 +642,6 @@ class MainWindow(QMainWindow):
         self.threshold_spin.setSingleStep(0.05)
         self.threshold_spin.setSuffix(" rad/s")
         self.threshold_spin.setToolTip("Minimum yaw rate for a Spin Candidate.")
-        self.threshold_crash = QDoubleSpinBox()
-        self.threshold_crash.setRange(0.5, 20.0)
-        self.threshold_crash.setDecimals(2)
-        self.threshold_crash.setSingleStep(0.1)
-        self.threshold_crash.setSuffix(" g")
-        self.threshold_crash.setToolTip("Minimum peak acceleration for a Possible crash Candidate.")
         self.threshold_nearmiss = QDoubleSpinBox()
         self.threshold_nearmiss.setRange(0.000001, 0.01)
         self.threshold_nearmiss.setDecimals(6)
@@ -664,8 +656,6 @@ class MainWindow(QMainWindow):
         thresholds_grid.addWidget(self.threshold_offtrack, 0, 3)
         thresholds_grid.addWidget(QLabel("Spin yaw rate:"), 1, 0)
         thresholds_grid.addWidget(self.threshold_spin, 1, 1)
-        thresholds_grid.addWidget(QLabel("Possible crash peak:"), 1, 2)
-        thresholds_grid.addWidget(self.threshold_crash, 1, 3)
         thresholds_grid.addWidget(QLabel("Near-miss lap gap:"), 2, 0)
         thresholds_grid.addWidget(self.threshold_nearmiss, 2, 1)
         self.candidate_advanced_panel.setVisible(False)
@@ -790,7 +780,6 @@ class MainWindow(QMainWindow):
             self.threshold_player_incident,
             self.threshold_offtrack,
             self.threshold_spin,
-            self.threshold_crash,
             self.threshold_nearmiss,
         ]
         for spinbox in (
@@ -812,7 +801,6 @@ class MainWindow(QMainWindow):
             self.threshold_player_incident,
             self.threshold_offtrack,
             self.threshold_spin,
-            self.threshold_crash,
             self.threshold_nearmiss,
         ):
             spinbox.valueChanged.connect(self._queue_save_settings)
@@ -950,7 +938,6 @@ class MainWindow(QMainWindow):
             self.chk_marker.setChecked(filters.get("replay_marker", True))
             self.chk_player_incident.setChecked(filters.get("player_incident", True))
             self.chk_spin.setChecked(filters.get("spin", True))
-            self.chk_crash.setChecked(filters.get("crash", True))
             self.chk_offtrack.setChecked(filters.get("offtrack", True))
             self.chk_nearmiss.setChecked(filters.get("near_miss", False))
             thresholds = settings.candidate_thresholds
@@ -962,9 +949,6 @@ class MainWindow(QMainWindow):
             )  # type: ignore[arg-type]
             self.threshold_spin.setValue(
                 thresholds.get("spin", DEFAULT_CANDIDATE_THRESHOLDS["spin"])
-            )  # type: ignore[arg-type]
-            self.threshold_crash.setValue(
-                thresholds.get("crash", DEFAULT_CANDIDATE_THRESHOLDS["crash"])
             )  # type: ignore[arg-type]
             self.threshold_nearmiss.setValue(
                 thresholds.get("near_miss", DEFAULT_CANDIDATE_THRESHOLDS["near_miss"])
@@ -1013,7 +997,6 @@ class MainWindow(QMainWindow):
                 "replay_marker": self.chk_marker.isChecked(),
                 "player_incident": self.chk_player_incident.isChecked(),
                 "spin": self.chk_spin.isChecked(),
-                "crash": self.chk_crash.isChecked(),
                 "offtrack": self.chk_offtrack.isChecked(),
                 "near_miss": self.chk_nearmiss.isChecked(),
             },
@@ -1021,7 +1004,6 @@ class MainWindow(QMainWindow):
                 "player_incident": self.threshold_player_incident.value(),
                 "offtrack": self.threshold_offtrack.value(),
                 "spin": self.threshold_spin.value(),
-                "crash": self.threshold_crash.value(),
                 "near_miss": self.threshold_nearmiss.value(),
             },
             scan_sessions_mode=self._scan_sessions_mode,
@@ -1641,8 +1623,6 @@ class MainWindow(QMainWindow):
             return "player_incident"
         if event.kind == "Spin":
             return "spin"
-        if event.kind == "Possible crash":
-            return "crash"
         if event.kind == "Off-track":
             return "offtrack"
         if event.kind == "Near-miss candidate":

@@ -17,7 +17,7 @@ An incident marker iRacing stored in the replay tape. "Official" means only that
 _Avoid_: Official incident, steward finding
 
 **Candidate**:
-A telemetry-derived **Event** offered for review because it matches a heuristic. Its kind says why it was created — Spin, Off-track, Possible crash (an acceleration spike), Near-miss candidate (a small longitudinal gap), or Player incident count — and it may be a false positive.
+A telemetry-derived **Event** offered for review because it matches a heuristic. Its kind says why it was created — Spin, Off-track, Near-miss candidate (a small longitudinal gap), or Player incident count — and it may be a false positive.
 _Avoid_: Detected incident, confirmed incident, hint
 
 **Race start**:

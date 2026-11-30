@@ -33,7 +33,6 @@ DEFAULT_CANDIDATE_THRESHOLDS: dict[str, float | int] = {
     "player_incident": 1,
     "offtrack": 1,
     "spin": 1.15,
-    "crash": 3.0,
     "near_miss": 0.00035,
 }
 
@@ -41,7 +40,6 @@ CANDIDATE_THRESHOLD_LIMITS: dict[str, tuple[float | int, float | int]] = {
     "player_incident": (1, 50),
     "offtrack": (1, 20),
     "spin": (0.1, 10.0),
-    "crash": (0.5, 20.0),
     "near_miss": (0.000001, 0.01),
 }
 
@@ -153,7 +151,6 @@ class AppSettings:
         "replay_marker": True,
         "player_incident": True,
         "spin": True,
-        "crash": True,
         "offtrack": True,
         "near_miss": False,
     })

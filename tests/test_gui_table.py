@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -78,6 +79,7 @@ class _FakeScanner:
     """Scanner double exposing all signals a Replay marker/Candidate scan wires."""
 
     def __init__(self, *args, **kwargs):
+        self.selected_session_nums = kwargs.get("selected_session_nums")
         self.status = _GuiSignal()
         self.incident_found = _GuiSignal()
         self.progress = _GuiSignal()
@@ -184,7 +186,6 @@ class EventTableTests(unittest.TestCase):
             "player_incident": ("threshold_player_incident", 2),
             "offtrack": ("threshold_offtrack", 3),
             "spin": ("threshold_spin", 2.25),
-            "crash": ("threshold_crash", 5.5),
             "near_miss": ("threshold_nearmiss", 0.0002),
         }
 
@@ -263,9 +264,30 @@ class EventTableTests(unittest.TestCase):
 
         self.assertEqual("Spin", self.window.chk_spin.text())
         self.assertEqual("Off-track", self.window.chk_offtrack.text())
-        self.assertEqual("Possible crash", self.window.chk_crash.text())
         self.assertEqual("Near-miss candidate", self.window.chk_nearmiss.text())
         self.assertEqual("Player incident count", self.window.chk_player_incident.text())
+
+    def test_removed_possible_crash_controls_are_absent(self):
+        window = self.window
+        # The deleted controls leave no Python-facing object names behind.
+        self.assertFalse(hasattr(window, "chk_crash"))
+        self.assertFalse(hasattr(window, "threshold_crash"))
+        self.assertNotIn("crash", window.filter_checkboxes)
+
+        checkbox_labels = [box.text() for box in window.findChildren(QCheckBox)]
+        label_texts = [label.text() for label in window.findChildren(QLabel)]
+        self.assertNotIn("Possible crash", checkbox_labels)
+        self.assertFalse(any("Possible crash" in text for text in label_texts))
+        self.assertFalse(any("peak" in text.casefold() for text in label_texts))
+        self.assertEqual(
+            {"player_incident", "offtrack", "spin", "near_miss"},
+            set(window._settings_from_ui().candidate_thresholds),
+        )
+        self.assertEqual(
+            {"race_start", "replay_marker", "player_incident", "spin",
+             "offtrack", "near_miss"},
+            set(window._settings_from_ui().filters),
+        )
 
     def test_review_filters_group_is_docked_above_table_with_live_count(self):
         window = self.window
@@ -307,10 +329,11 @@ class EventTableTests(unittest.TestCase):
         labels = [checkbox.text() for checkbox in filters.findChildren(QCheckBox)]
         for expected in (
             "Race start", "Replay markers", "Player incident count", "Spin",
-            "Possible crash", "Off-track", "Near-miss candidate",
+            "Off-track", "Near-miss candidate",
         ):
             with self.subTest(label=expected):
                 self.assertIn(expected, labels)
+        self.assertNotIn("Possible crash", labels)
 
         # No legacy Event sources wording remains anywhere visible.
         self.assertFalse(
@@ -1138,7 +1161,10 @@ class EventTableTests(unittest.TestCase):
         self.assertEqual(before, store.path.read_text(encoding="utf-8"))
         loaded = store.load()
         self.assertEqual("Seeded", loaded.event_name)
-        self.assertEqual(seeded_thresholds, loaded.candidate_thresholds)
+        # The legacy crash key in the old file is ignored on load.
+        expected = seeded_thresholds.copy()
+        del expected["crash"]
+        self.assertEqual(expected, loaded.candidate_thresholds)
 
     def test_ui_edit_preserves_settings_with_no_ui_control(self):
         self.window._apply_settings(AppSettings(
@@ -1757,6 +1783,87 @@ class EventTableTests(unittest.TestCase):
         for key in ("offtrack", "near_miss"):
             with self.subTest(key=key):
                 self.assertEqual(defaults[key], loaded.candidate_thresholds[key])
+
+    def test_extreme_acceleration_produces_no_removed_kind_but_other_kinds_fire(self):
+        self.window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 1, "session_type": "Practice", "session_name": "Practice", "label": "Practice (S1)"},
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"},
+            ],
+        })
+        # Extreme player-car g forces used to create repeated Possible crash
+        # rows; the same sample still drives the other proximity-based rules.
+        high_g = self._telemetry(
+            replay_time=101.0,
+            frame=6060,
+            replay_session_num=2,
+            yaw_rate=1.4,
+            lat_accel=25.0,
+            long_accel=-25.0,
+            car_track_surfaces=[
+                SURFACE_ON_TRACK, SURFACE_ON_TRACK,
+                SURFACE_OFF_TRACK, SURFACE_ON_TRACK,
+            ],
+            car_lap_dist_pct=[0.5, 0.5001, 0.6, 0.7],
+        )
+        # A later, well-separated sample raises the player incident counter so
+        # that rule fires without collapsing onto the same-car Spin row.
+        later = self._telemetry(
+            replay_time=110.0, frame=6200, replay_session_num=2, player_incidents=1
+        )
+        scanner = self._run_candidate_scan([
+            self._telemetry(replay_session_num=2), high_g, later,
+        ])
+
+        kinds = self._table_kinds()
+        self.assertNotIn("Possible crash", kinds)
+        self.assertEqual(
+            {"Spin", "Off-track", "Near-miss candidate", "Player incident count"},
+            set(kinds),
+        )
+        # Session scope is unchanged: the Candidate scan still targets the
+        # current Replay Session only.
+        self.assertEqual({2}, scanner.selected_session_nums)
+        # The standard false-positive warning survives the removal.
+        self.assertIn("Candidates may be false positives", self.window.log.toPlainText())
+
+    def test_legacy_crash_settings_open_clean_and_are_dropped_on_next_save(self):
+        path = self.window.settings_store.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "filters": {"crash": True, "spin": False},
+            "candidate_thresholds": {
+                "player_incident": 2,
+                "offtrack": 3,
+                "spin": 2.25,
+                "crash": 9.5,
+                "near_miss": 0.0002,
+            },
+            "scan_sessions_mode": "all",
+        }), encoding="utf-8")
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+
+        # No UI residue for the removed kind; the remaining values still load.
+        self.assertFalse(hasattr(reopened, "chk_crash"))
+        self.assertFalse(hasattr(reopened, "threshold_crash"))
+        self.assertNotIn("crash", reopened.filter_checkboxes)
+        self.assertFalse(reopened.chk_spin.isChecked())
+        self.assertEqual(2.25, reopened.threshold_spin.value())
+        self.assertEqual("all", reopened._scan_sessions_mode)
+
+        # The next ordinary save omits the legacy key from both mappings.
+        reopened.intro_seconds.setValue(9.5)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("crash", saved["filters"])
+        self.assertNotIn("crash", saved["candidate_thresholds"])
+        self.assertEqual(2.25, saved["candidate_thresholds"]["spin"])
 
     @staticmethod
     def _layout_holding(parent, layout_type, widgets):
