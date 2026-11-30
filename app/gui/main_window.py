@@ -174,6 +174,7 @@ class MainWindow(QMainWindow):
         self._events_by_id: dict[str, Incident] = {}
         self._row_by_event_id: dict[str, int] = {}
         self._activity: str | None = None
+        self._stop_requested = False
         # Authoritative connection state for the title-row icon. Free-form
         # status text never drives the glyph, colour or accessible name.
         self._connection_state = "not_connected"
@@ -2147,6 +2148,7 @@ class MainWindow(QMainWindow):
 
     def _begin_activity(self, activity: str) -> None:
         self._activity = activity
+        self._stop_requested = False
         self._update_controls()
 
     def _finish_activity(self, activity: str) -> None:
@@ -2189,9 +2191,13 @@ class MainWindow(QMainWindow):
         self.refresh_cameras_btn.setEnabled(not busy and ready)
         self.jump_btn.setEnabled(not busy and self._selected_event() is not None)
         self.record_btn.setEnabled(not busy and ready and has_included_events)
-        self.stop_btn.setEnabled(recording)
+        # Stop safely applies to whichever operation is active, not just recording.
+        self.stop_btn.setEnabled(busy)
 
     def _stop_all(self) -> None:
+        if self._stop_requested:
+            return
+        self._stop_requested = True
         if self.scanner and self.scanner.isRunning():
             self.scanner.stop()
         if self.hint_scanner and self.hint_scanner.isRunning():
@@ -2203,7 +2209,6 @@ class MainWindow(QMainWindow):
         if self.recorder and self.recorder.isRunning():
             self.recorder.stop()
         self._log("Stop requested. The active operation will finish safely.")
-        self.stop_btn.setEnabled(False)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API spelling
         self._stop_all()
