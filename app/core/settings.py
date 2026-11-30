@@ -170,6 +170,18 @@ class AppSettings:
     candidate_advanced_expanded: bool = False
     overlay_advanced_expanded: bool = False
 
+    # Driver filters. Only exclusions are saved; every other driver in the
+    # loaded replay is included. An exclusion is keyed by the car index and the
+    # driver name iRacing reported for it, so a reused index cannot exclude a
+    # different driver.
+    excluded_drivers: list[dict[str, Any]] = field(default_factory=list)
+    # Opt-in row visibility: off means every Event stays listed.
+    hide_excluded: bool = False
+    # Persisted view state for the review toolbar drawers. Both start collapsed
+    # so older settings files open with the compact layout.
+    event_types_expanded: bool = False
+    drivers_expanded: bool = False
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -201,6 +213,37 @@ class AppSettings:
             candidate = value.get(name, default)
             return candidate if isinstance(candidate, bool) else default
 
+        def exclusions(raw: Any) -> list[dict[str, Any]]:
+            """Keep only complete car-index/name pairs; included drivers are implicit."""
+
+            if not isinstance(raw, list):
+                return []
+            entries: list[dict[str, Any]] = []
+            seen: set[tuple[int, str]] = set()
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                raw_index = item.get("car_idx")
+                raw_name = item.get("driver_name")
+                if isinstance(raw_index, bool) or not isinstance(raw_name, str):
+                    continue
+                if not raw_name.strip():
+                    continue
+                try:
+                    car_index = int(raw_index)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if car_index < 0 or (
+                    isinstance(raw_index, float) and raw_index != car_index
+                ):
+                    continue
+                key = (car_index, raw_name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append({"car_idx": car_index, "driver_name": raw_name})
+            return entries
+
         corner_mode = text("race_start_corner_mode", defaults.race_start_corner_mode)
         if corner_mode not in {"heuristic", "manual_frame", "manual_lap_pct", "seconds_after_start"}:
             corner_mode = defaults.race_start_corner_mode
@@ -222,6 +265,8 @@ class AppSettings:
                     scan_session_nums.append(int(item))
                 except (TypeError, ValueError):
                     continue
+
+        excluded_drivers = exclusions(value.get("excluded_drivers"))
 
         known = {
             "pre_roll": number("pre_roll", defaults.pre_roll, 0.0, 60.0),
@@ -282,6 +327,11 @@ class AppSettings:
             "overlay_advanced_expanded": boolean(
                 "overlay_advanced_expanded", defaults.overlay_advanced_expanded
             ),
+            "hide_excluded": boolean("hide_excluded", defaults.hide_excluded),
+            "event_types_expanded": boolean(
+                "event_types_expanded", defaults.event_types_expanded
+            ),
+            "drivers_expanded": boolean("drivers_expanded", defaults.drivers_expanded),
         }
         filters = defaults.filters.copy()
         if isinstance(value.get("filters"), dict):
@@ -304,7 +354,12 @@ class AppSettings:
                     integer=key in CANDIDATE_THRESHOLD_INTEGER_KEYS,
                     source=saved_thresholds,
                 )
-        return cls(**known, filters=filters, candidate_thresholds=candidate_thresholds)
+        return cls(
+            **known,
+            filters=filters,
+            candidate_thresholds=candidate_thresholds,
+            excluded_drivers=excluded_drivers,
+        )
 
 
 class SettingsStore:

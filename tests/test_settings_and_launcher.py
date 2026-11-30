@@ -164,6 +164,92 @@ class SettingsStoreTests(unittest.TestCase):
             self.assertTrue(loaded.candidate_advanced_expanded)
             self.assertTrue(loaded.overlay_advanced_expanded)
 
+    def test_old_settings_files_get_driver_filter_defaults(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            path.write_text(json.dumps({"pre_roll": 3.0}), encoding="utf-8")
+            loaded = SettingsStore(path).load()
+
+        self.assertEqual([], loaded.excluded_drivers)
+        self.assertFalse(loaded.hide_excluded)
+        self.assertFalse(loaded.event_types_expanded)
+        self.assertFalse(loaded.drivers_expanded)
+        # An unrelated saved setting keeps its value.
+        self.assertEqual(3.0, loaded.pre_roll)
+
+    def test_driver_filter_settings_round_trip_through_the_store(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            path.write_text(json.dumps({
+                "pre_roll": 3.5,
+                "filters": {"spin": False},
+                "excluded_drivers": [
+                    {"car_idx": 2, "driver_name": "Ada"},
+                    {"car_idx": 7, "driver_name": "Grace"},
+                ],
+                "hide_excluded": True,
+                "event_types_expanded": True,
+                "drivers_expanded": False,
+            }), encoding="utf-8")
+            store = SettingsStore(path)
+            loaded = store.load()
+
+            expected_exclusions = [
+                {"car_idx": 2, "driver_name": "Ada"},
+                {"car_idx": 7, "driver_name": "Grace"},
+            ]
+            self.assertEqual(expected_exclusions, loaded.excluded_drivers)
+            self.assertTrue(loaded.hide_excluded)
+            self.assertTrue(loaded.event_types_expanded)
+            self.assertFalse(loaded.drivers_expanded)
+            self.assertEqual(3.5, loaded.pre_roll)
+            self.assertFalse(loaded.filters["spin"])
+
+            store.save(loaded)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(expected_exclusions, saved["excluded_drivers"])
+        self.assertTrue(saved["hide_excluded"])
+        self.assertTrue(saved["event_types_expanded"])
+        self.assertFalse(saved["drivers_expanded"])
+        self.assertNotIn("included_drivers", saved)
+        self.assertEqual(3.5, saved["pre_roll"])
+        self.assertFalse(saved["filters"]["spin"])
+
+    def test_invalid_driver_filter_values_fall_back_to_defaults(self):
+        loaded = AppSettings.from_dict({
+            "excluded_drivers": "Ada",
+            "hide_excluded": "yes",
+            "event_types_expanded": 1,
+            "drivers_expanded": None,
+        })
+        self.assertEqual([], loaded.excluded_drivers)
+        self.assertFalse(loaded.hide_excluded)
+        self.assertFalse(loaded.event_types_expanded)
+        self.assertFalse(loaded.drivers_expanded)
+
+        partial = AppSettings.from_dict({
+            "excluded_drivers": [
+                {"car_idx": 2, "driver_name": "Ada"},
+                {"car_idx": "6", "driver_name": "Numeric"},
+                {"car_idx": 3},
+                {"driver_name": "No index"},
+                {"car_idx": 4, "driver_name": ""},
+                {"car_idx": "bad", "driver_name": "Bad"},
+                {"car_idx": True, "driver_name": "Boolean index"},
+                {"car_idx": 5, "driver_name": 42},
+                "not a mapping",
+                {"car_idx": 2, "driver_name": "Ada"},
+            ],
+        })
+        self.assertEqual(
+            [
+                {"car_idx": 2, "driver_name": "Ada"},
+                {"car_idx": 6, "driver_name": "Numeric"},
+            ],
+            partial.excluded_drivers,
+        )
+
     def test_old_settings_json_gets_overlay_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
