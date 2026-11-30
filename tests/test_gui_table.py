@@ -119,6 +119,20 @@ class _FakeReplayMarkerScan:
         return False
 
 
+class _StoppableWorker:
+    """Worker double that stays running after a stop request."""
+
+    def __init__(self):
+        self.stop_calls = 0
+        self.running = True
+
+    def stop(self):
+        self.stop_calls += 1
+
+    def isRunning(self):
+        return self.running
+
+
 class EventTableTests(unittest.TestCase):
     """Exercise the real table with an offscreen Qt platform."""
 
@@ -1963,26 +1977,55 @@ class EventTableTests(unittest.TestCase):
         checkbox.setChecked(False)
         self.assertFalse(window.record_btn.isEnabled())
 
-    def test_stop_safely_is_enabled_only_during_a_recording_run(self):
+    def test_stop_safely_is_enabled_during_every_active_operation(self):
         window = self.window
         self.assertFalse(window.stop_btn.isEnabled())
-        for activity in ("preflight", "official", "hints", "jump", "race_start"):
+        for activity in (
+            "preflight", "official", "hints", "race_start", "jump", "record",
+        ):
             with self.subTest(activity=activity):
                 window._begin_activity(activity)
                 try:
-                    self.assertFalse(window.stop_btn.isEnabled())
-                    self.assertTrue(window.pre.isEnabled())
+                    self.assertTrue(window.stop_btn.isEnabled())
+                    # Only a Recording run locks the settings controls.
+                    self.assertEqual(window.pre.isEnabled(), activity != "record")
                 finally:
                     window._finish_activity(activity)
+                self.assertFalse(window.stop_btn.isEnabled())
+                self.assertTrue(window.pre.isEnabled())
 
-        window._begin_activity("record")
-        try:
-            self.assertTrue(window.stop_btn.isEnabled())
-            self.assertFalse(window.pre.isEnabled())
-        finally:
-            window._finish_activity("record")
-        self.assertFalse(window.stop_btn.isEnabled())
-        self.assertTrue(window.pre.isEnabled())
+    def test_stop_safely_stays_enabled_and_is_idempotent_after_a_stop_request(self):
+        window = self.window
+        cases = (
+            ("official", "scanner"),
+            ("hints", "hint_scanner"),
+            ("race_start", "race_start_scanner"),
+            ("jump", "jump_worker"),
+            ("record", "recorder"),
+        )
+        for activity, worker_name in cases:
+            with self.subTest(activity=activity):
+                worker = _StoppableWorker()
+                setattr(window, worker_name, worker)
+                window._begin_activity(activity)
+                prior_stop_logs = window.log.toPlainText().count("Stop requested")
+                try:
+                    window._stop_all()
+                    self.assertTrue(window.stop_btn.isEnabled())
+                    self.assertEqual(activity, window._activity)
+                    self.assertEqual(1, worker.stop_calls)
+                    window._stop_all()
+                    self.assertTrue(window.stop_btn.isEnabled())
+                    self.assertEqual(1, worker.stop_calls)
+                    self.assertEqual(
+                        prior_stop_logs + 1,
+                        window.log.toPlainText().count("Stop requested"),
+                    )
+                    window._finish_activity(activity)
+                    self.assertFalse(window.stop_btn.isEnabled())
+                finally:
+                    setattr(window, worker_name, None)
+                    window._finish_activity(activity)
 
     def test_title_row_connection_icon_is_the_only_visible_status_indicator(self):
         window = self.window
