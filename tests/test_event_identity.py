@@ -49,6 +49,7 @@ class EventIdentityTests(unittest.TestCase):
             ("Race start", "Race start detector", PROVENANCE_RACE_START),
             ("Spin", "Telemetry heuristic", PROVENANCE_CANDIDATE),
             ("Player incident count", "Player telemetry", PROVENANCE_CANDIDATE),
+            ("Possible crash", "Telemetry heuristic", PROVENANCE_CANDIDATE),
             ("Unknown legacy kind", "legacy", PROVENANCE_CANDIDATE),
         ]
         for kind, source, expected in cases:
