@@ -64,12 +64,20 @@ class DomainDocumentationTests(unittest.TestCase):
         for kind in (
             "Spin",
             "Off-track",
-            "Possible crash",
             "Near-miss candidate",
             "Player incident count",
         ):
             with self.subTest(kind=kind):
                 self.assertIn(kind, self.readme)
+
+    def test_docs_do_not_mention_the_removed_candidate_kind(self):
+        for label, text in (
+            ("README", self.readme_folded),
+            ("GLOSSARY", self.glossary_folded),
+        ):
+            with self.subTest(doc=label):
+                self.assertNotIn("possible crash", text)
+                self.assertNotIn("acceleration spike", text)
 
     def test_readme_does_not_use_avoided_terms_as_domain_vocabulary(self):
         prose = _without_literal_artifact_names(self.readme).lower()
