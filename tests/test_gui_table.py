@@ -1508,32 +1508,59 @@ class EventTableTests(unittest.TestCase):
         scroll.setValue(scroll.maximum() // 2)
         position = scroll.value()
 
-        excluded = self._marker(
-            frame=3_300, time=55.0, car_idx=50, driver_name="Hidden add"
-        )
-        excluded.include = False
-        self.window._add_event(excluded)
-        self.assertTrue(
-            self.window.table.isRowHidden(
-                self.window._row_by_event_id[excluded.event_id]
+        scroll_calls = []
+        original_scroll = self.window.table.scrollToItem
+
+        def record_scroll(item, hint):
+            scroll_calls.append(item.row())
+            return original_scroll(item, hint)
+
+        with patch.object(
+            self.window.table, "scrollToItem", side_effect=record_scroll
+        ):
+            excluded = self._marker(
+                frame=3_300, time=55.0, car_idx=50, driver_name="Hidden add"
             )
-        )
-        self.assertEqual(position, scroll.value())
-
-        self.window._iracing_ready = True
-        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
-            self.window._start_recording()
-        try:
-            updated.recording_status = "Recorded"
-            self.window.recorder.event_done.emit(updated)
+            excluded.include = False
+            self.window._add_event(excluded)
+            self.assertTrue(
+                self.window.table.isRowHidden(
+                    self.window._row_by_event_id[excluded.event_id]
+                )
+            )
+            self.assertEqual([], scroll_calls)
             self.assertEqual(position, scroll.value())
-        finally:
-            self.window._finish_activity("record")
 
-        # Showing the Events again must not replay a delayed scroll jump.
-        hide.setChecked(False)
-        self.assertFalse(self.window.table.isRowHidden(updated_row))
-        self.assertEqual(position, scroll.value())
+            self.window._iracing_ready = True
+            with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+                self.window._start_recording()
+            try:
+                updated.recording_status = "Recorded"
+                self.window.recorder.event_done.emit(updated)
+                self.assertEqual([], scroll_calls)
+                self.assertEqual(position, scroll.value())
+            finally:
+                self.window._finish_activity("record")
+
+            # Showing the Events again must not replay a delayed scroll jump.
+            hide.setChecked(False)
+            for _ in range(4):
+                self.app.processEvents()
+            self.assertFalse(self.window.table.isRowHidden(
+                self.window._row_by_event_id[updated.event_id]
+            ))
+            self.assertEqual([], scroll_calls)
+            self.assertEqual(position, scroll.value())
+
+            # A visible Event still follows autoscroll exactly as #47/#48 require.
+            visible = self._marker(
+                frame=3_900, time=65.0, car_idx=51, driver_name="Visible add"
+            )
+            self.window._add_event(visible)
+            self.assertEqual(
+                [self.window._row_by_event_id[visible.event_id]], scroll_calls
+            )
+            self.assertTrue(self._event_row_is_visible(visible))
 
     def test_camera_picker_preserves_manual_group(self):
         self.window._camera_group_name = ""
