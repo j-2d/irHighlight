@@ -2940,6 +2940,10 @@ class DriverInventoryTests(unittest.TestCase):
         self.assertEqual(["Alice", "Bob", "Carol"], [box.text() for box in options])
         self.assertTrue(all(box.isChecked() for box in options))
         self.assertTrue(self.window.findChild(QLabel, "driversEmpty").isHidden())
+        self.assertEqual(
+            "Drivers (3 of 3 included)",
+            self.window.findChild(QToolButton, "driversToggle").text(),
+        )
 
     def test_saved_exclusion_applies_only_to_the_same_car_index_and_name(self):
         SettingsStore().save(AppSettings(excluded_drivers=[

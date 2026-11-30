@@ -268,6 +268,7 @@ class MainWindow(QMainWindow):
             self.drivers_options_layout.addWidget(option)
         self.drivers_empty.setVisible(not self.driver_inventory)
         self.drivers_options.setVisible(bool(self.driver_inventory))
+        self._update_drivers_button()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -1058,21 +1059,13 @@ class MainWindow(QMainWindow):
         self._save_drawer_view_state()
 
     def _update_drivers_button(self) -> None:
-        """Show how many known drivers are included by the saved exclusions."""
+        """Show how many replay drivers are currently included."""
 
-        excluded = set()
-        for item in self._current_settings.excluded_drivers:
-            try:
-                car_idx = int(item.get("car_idx"))
-            except (TypeError, ValueError):
-                continue
-            excluded.add((car_idx, str(item.get("driver_name") or "")))
         included = sum(
-            1 for car_idx, name in self._driver_names.items()
-            if (car_idx, name) not in excluded
+            1 for is_included in self.driver_inventory.values() if is_included
         )
         self.drivers_toggle.setText(
-            f"Drivers ({included} of {len(self._driver_names)} included)"
+            f"Drivers ({included} of {len(self.driver_inventory)} included)"
         )
 
     def _apply_settings(self, settings: AppSettings) -> None:
