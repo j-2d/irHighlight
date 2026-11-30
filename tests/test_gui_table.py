@@ -2518,6 +2518,9 @@ class EventTableTests(unittest.TestCase):
         self.assertIs(self.window.stop_btn, actions.itemAtPosition(1, 0).widget())
         # Stop safely occupies both action columns.
         self.assertIs(self.window.stop_btn, actions.itemAtPosition(1, 1).widget())
+        self.assertIs(self.window.clear_events_btn, actions.itemAtPosition(2, 0).widget())
+        # Clear event table occupies both action columns.
+        self.assertIs(self.window.clear_events_btn, actions.itemAtPosition(2, 1).widget())
         # The old bottom action row and the visible session note are gone.
         self.assertIsNone(
             self._layout_holding(
@@ -2544,7 +2547,7 @@ class EventTableTests(unittest.TestCase):
         self.assertTrue(window.preflight_btn.isEnabled())
         for button in (
             window.scan_btn, window.hints_btn, window.jump_btn,
-            window.record_btn, window.stop_btn,
+            window.record_btn, window.stop_btn, window.clear_events_btn,
         ):
             with self.subTest(button=button.text()):
                 self.assertFalse(button.isEnabled())
@@ -2559,9 +2562,11 @@ class EventTableTests(unittest.TestCase):
         self.assertTrue(window.hints_btn.isEnabled())
         self.assertFalse(window.jump_btn.isEnabled())  # no selected Event
         self.assertFalse(window.record_btn.isEnabled())  # no Events yet
+        self.assertFalse(window.clear_events_btn.isEnabled())  # no Events yet
 
         window._add_event(self._marker(session_num=2, include=False))
         self.assertFalse(window.record_btn.isEnabled())
+        self.assertTrue(window.clear_events_btn.isEnabled())
         checkbox = window.table.cellWidget(0, 0)
         self.assertFalse(checkbox.isChecked())
         checkbox.setChecked(True)
@@ -2572,9 +2577,106 @@ class EventTableTests(unittest.TestCase):
         checkbox.setChecked(False)
         self.assertFalse(window.record_btn.isEnabled())
 
+    def test_clear_events_button_empties_review_table_and_resets_controls(self):
+        window = self.window
+        window._preflight_checked({
+            "connected": True,
+            "replay_loaded": True,
+            "session_num": 2,
+            "sessions": [
+                {"num": 2, "session_type": "Race", "session_name": "Race", "label": "Race (S2)"}
+            ],
+        })
+        marker = self._marker(session_num=2)
+        spin = self._hint(
+            kind="Spin", frame=660, time=11.0, session_num=2,
+            car_idx=4, driver_name="Bob",
+        )
+        window._add_event(marker)
+        window._add_event(spin)
+        window.table.selectRow(0)
+        window.progress.setRange(0, 250)
+        window.progress.setValue(125)
+        window.pre.setValue(3.5)
+        manual_start = object()
+        manual_corner = object()
+        window._manual_race_start = manual_start
+        window._manual_race_corner = manual_corner
+        window._official_markers_accepted = 3
+        window._hint_scan_failed = True
+        connection_before = (
+            window._iracing_ready,
+            window._connection_state,
+            window._current_replay_session_num,
+        )
+        sessions_before = (
+            list(window._session_options),
+            window._scan_sessions_mode,
+            list(window._scan_session_nums),
+            window._selected_scan_session_nums(),
+        )
+        settings_before = (window.pre.value(), window._current_settings)
+        marks_before = (window._manual_race_start, window._manual_race_corner)
+        counters_before = (
+            window._official_markers_accepted,
+            window._hint_scan_failed,
+        )
+        self.assertEqual(2, window.table.rowCount())
+        self.assertTrue(window.jump_btn.isEnabled())
+        self.assertTrue(window.record_btn.isEnabled())
+        self.assertTrue(window.clear_events_btn.isEnabled())
+
+        window.clear_events_btn.click()
+
+        self.assertEqual(0, window.table.rowCount())
+        self.assertEqual([], window.incidents)
+        self.assertEqual({}, window._events_by_id)
+        self.assertEqual({}, window._row_by_event_id)
+        self.assertEqual(0, window.progress.minimum())
+        self.assertEqual(100, window.progress.maximum())
+        self.assertEqual(0, window.progress.value())
+        self.assertEqual("0 of 0 Events included", window.filter_count.text())
+        self.assertFalse(window.jump_btn.isEnabled())
+        self.assertFalse(window.record_btn.isEnabled())
+        self.assertFalse(window.clear_events_btn.isEnabled())
+        self.assertIn(
+            "Cleared 2 Events from the review table.",
+            window.log.toPlainText(),
+        )
+
+        # Clearing the review table is separate from connection, session,
+        # settings, manual marks and scan state.
+        self.assertEqual(connection_before, (
+            window._iracing_ready,
+            window._connection_state,
+            window._current_replay_session_num,
+        ))
+        self.assertEqual(sessions_before, (
+            list(window._session_options),
+            window._scan_sessions_mode,
+            list(window._scan_session_nums),
+            window._selected_scan_session_nums(),
+        ))
+        self.assertEqual(
+            settings_before, (window.pre.value(), window._current_settings)
+        )
+        self.assertEqual(
+            marks_before, (window._manual_race_start, window._manual_race_corner)
+        )
+        self.assertEqual(counters_before, (
+            window._official_markers_accepted,
+            window._hint_scan_failed,
+        ))
+
+        window._add_event(self._marker(frame=720, time=12.0, session_num=2))
+        self.assertEqual(1, window.table.rowCount())
+        self.assertTrue(window.clear_events_btn.isEnabled())
+
     def test_stop_safely_is_enabled_during_every_active_operation(self):
         window = self.window
         self.assertFalse(window.stop_btn.isEnabled())
+        window._add_event(self._marker())
+        self.assertTrue(window.clear_events_btn.isEnabled())
         for activity in (
             "preflight", "official", "hints", "race_start", "jump", "record",
         ):
@@ -2582,12 +2684,14 @@ class EventTableTests(unittest.TestCase):
                 window._begin_activity(activity)
                 try:
                     self.assertTrue(window.stop_btn.isEnabled())
+                    self.assertFalse(window.clear_events_btn.isEnabled())
                     # Only a Recording run locks the settings controls.
                     self.assertEqual(window.pre.isEnabled(), activity != "record")
                 finally:
                     window._finish_activity(activity)
                 self.assertFalse(window.stop_btn.isEnabled())
                 self.assertTrue(window.pre.isEnabled())
+                self.assertTrue(window.clear_events_btn.isEnabled())
 
     def test_stop_safely_stays_enabled_and_is_idempotent_after_a_stop_request(self):
         window = self.window
