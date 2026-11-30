@@ -1054,6 +1054,20 @@ class EventTableTests(unittest.TestCase):
             ),
         )
 
+    @staticmethod
+    def _autoscroll_checkbox(window):
+        """Find the labelled autoscroll control through the GUI seam."""
+
+        matches = [
+            checkbox for checkbox in window.findChildren(QCheckBox)
+            if "autoscroll" in checkbox.text().casefold()
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                f"expected one labelled autoscroll control, found {len(matches)}"
+            )
+        return matches[0]
+
     def test_autoscroll_new_replay_marker_at_start_of_sorted_table(self):
         scroll = self._show_scrollable_table()
         scroll.setValue(scroll.maximum())
@@ -1185,6 +1199,61 @@ class EventTableTests(unittest.TestCase):
             recorder.event_done.emit(updated)
             self.assertTrue(self._event_row_is_visible(updated))
             self.assertFalse(self._event_row_is_visible(added))
+        finally:
+            self.window._finish_activity("record")
+
+    def test_disabling_autoscroll_leaves_scroll_position_on_addition_and_status_change(self):
+        scroll = self._show_scrollable_table()
+        self._autoscroll_checkbox(self.window).setChecked(False)
+        events = list(self.window.incidents)
+        updated = events[7]
+        scroll.setValue(scroll.maximum() // 2)
+        position = scroll.value()
+
+        added = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="No follow")
+        self.window._add_event(added)
+        self.assertEqual(position, scroll.value())
+
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertEqual(position, scroll.value())
+        finally:
+            self.window._finish_activity("record")
+
+    def test_autoscroll_control_sits_with_review_controls_and_starts_enabled(self):
+        checkbox = self._autoscroll_checkbox(self.window)
+        self.assertTrue(checkbox.isChecked())
+
+        review_groups = [
+            group for group in self.window.findChildren(QGroupBox)
+            if group.objectName() == "reviewFilters"
+        ]
+        self.assertEqual(1, len(review_groups))
+        self.assertIn(checkbox, review_groups[0].findChildren(QCheckBox))
+
+    def test_enabled_autoscroll_follows_addition_and_status_change(self):
+        scroll = self._show_scrollable_table()
+        self._autoscroll_checkbox(self.window).setChecked(True)
+        scroll.setValue(scroll.maximum())
+
+        added = self._marker(frame=3_300, time=55.0, car_idx=50, driver_name="Follow add")
+        self.window._add_event(added)
+        self.assertTrue(self._event_row_is_visible(added))
+
+        updated = self.window.incidents[1]
+        scroll.setValue(scroll.maximum())
+        self.assertFalse(self._event_row_is_visible(updated))
+        self.window._iracing_ready = True
+        with patch.object(main_window_module, "NativeRecorder", _FakeRecorder):
+            self.window._start_recording()
+        try:
+            updated.recording_status = "Recorded"
+            self.window.recorder.event_done.emit(updated)
+            self.assertTrue(self._event_row_is_visible(updated))
         finally:
             self.window._finish_activity("record")
 
@@ -1330,6 +1399,23 @@ class EventTableTests(unittest.TestCase):
         self.assertFalse(loaded.filters["replay_marker"])
         # An explicit save would announce itself in the log; autosave does not.
         self.assertNotIn("Settings saved to", self.window.log.toPlainText())
+
+    def test_autoscroll_preference_round_trips_and_defaults_to_enabled(self):
+        checkbox = self._autoscroll_checkbox(self.window)
+        self.assertTrue(checkbox.isChecked())
+        self.assertTrue(self.window.settings_store.load().autoscroll_enabled)
+
+        checkbox.setChecked(False)
+        self.assertFalse(self.window.settings_store.load().autoscroll_enabled)
+
+        with patch.object(main_window_module.QTimer, "singleShot"):
+            reopened = MainWindow()
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.close)
+        self.assertFalse(self._autoscroll_checkbox(reopened).isChecked())
+
+        self._autoscroll_checkbox(reopened).setChecked(True)
+        self.assertTrue(self.window.settings_store.load().autoscroll_enabled)
 
     def test_no_save_settings_control_is_present(self):
         buttons = self.window.findChildren(QPushButton)
