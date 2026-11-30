@@ -248,6 +248,7 @@ class StubWindow:
         self.finished = []
         self.activities = []
         self._activity = None
+        self._stop_requested = False
         self.scanner = None
         self.hint_scanner = None
         self.race_start_scanner = None
@@ -276,6 +277,7 @@ class StubWindow:
 
     def _begin_activity(self, activity):
         self._activity = activity
+        self._stop_requested = False
         self.activities.append(activity)
 
     def _show_error(self, message):
