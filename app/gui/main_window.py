@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -189,6 +190,7 @@ class MainWindow(QMainWindow):
         # Inclusion is kept per identity so a refresh cannot revive a saved
         # exclusion or apply one to a different driver at the same index.
         self.driver_inventory: dict[tuple[int, str], bool] = {}
+        self._driver_option_widgets: dict[tuple[int, str], QCheckBox] = {}
         # Programmatic widget updates in _apply_settings must not be saved.
         self._loading_settings = False
         self._save_error_reported = False
@@ -257,17 +259,74 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
+        self._driver_option_widgets.clear()
         for (car_index, name), included in self.driver_inventory.items():
+            key = (car_index, name)
             option = QCheckBox(name)
             option.setObjectName("driverOption")
             option.setAccessibleName(name)
             option.setToolTip(f"Car index {car_index}: {name}")
+            option.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            option.setEnabled(self._activity != "record")
             option.setChecked(included)
             option.setProperty("car_idx", car_index)
             option.setProperty("driver_name", name)
+            option.toggled.connect(
+                lambda checked, option_key=key: self._on_driver_option_toggled(
+                    option_key, checked
+                )
+            )
+            self._driver_option_widgets[key] = option
             self.drivers_options_layout.addWidget(option)
         self.drivers_empty.setVisible(not self.driver_inventory)
         self.drivers_options.setVisible(bool(self.driver_inventory))
+        self.drivers_scroll.setVisible(bool(self.driver_inventory))
+        self._apply_driver_search()
+        self._update_drivers_button()
+
+    def _apply_driver_search(self) -> None:
+        """Narrow the visible options without changing the full inventory."""
+
+        needle = self.drivers_search.text().strip().casefold()
+        for (_, name), option in self._driver_option_widgets.items():
+            option.setVisible(not needle or needle in name.casefold())
+
+    def _on_driver_search_changed(self, _text: str) -> None:
+        self._apply_driver_search()
+
+    def _set_all_drivers(self, included: bool) -> None:
+        """Apply All / None to the full replay list, not just the search hits."""
+
+        if self._loading_settings:
+            return
+        for key in self.driver_inventory:
+            self.driver_inventory[key] = included
+        for option in self._driver_option_widgets.values():
+            option.blockSignals(True)
+            option.setChecked(included)
+            option.blockSignals(False)
+        self._save_driver_exclusions()
+
+    def _on_driver_option_toggled(
+        self, key: tuple[int, str], included: bool
+    ) -> None:
+        if self._loading_settings:
+            return
+        self.driver_inventory[key] = included
+        self._save_driver_exclusions()
+
+    def _save_driver_exclusions(self) -> None:
+        """Persist only excluded car-index/reported-name pairs."""
+
+        if self._loading_settings or self._activity == "record":
+            return
+        excluded = [
+            {"car_idx": car_index, "driver_name": name}
+            for (car_index, name), included in sorted(self.driver_inventory.items())
+            if not included
+        ]
+        settings = replace(self._current_settings, excluded_drivers=excluded)
+        self._persist_settings(settings, announce=False)
         self._update_drivers_button()
 
     def _build_ui(self) -> None:
@@ -726,26 +785,63 @@ class MainWindow(QMainWindow):
 
         self.drivers_panel = QWidget()
         self.drivers_panel.setObjectName("driversPanel")
-        drivers_layout = QVBoxLayout(self.drivers_panel)
-        drivers_layout.setContentsMargins(0, 0, 0, 0)
-        drivers_empty = QLabel("Driver information loads with the replay.")
-        drivers_empty.setWordWrap(True)
-        drivers_layout.addWidget(drivers_empty)
-        self.drivers_panel.setVisible(False)
-        layout.addWidget(self.drivers_panel)
+        panel_layout = QVBoxLayout(self.drivers_panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
 
         drivers_box = QGroupBox("Drivers to include")
         drivers_box.setObjectName("driverInventory")
         drivers_layout = QVBoxLayout(drivers_box)
         self.drivers_empty = QLabel("No replay drivers available")
         self.drivers_empty.setObjectName("driversEmpty")
+        self.drivers_empty.setWordWrap(True)
         drivers_layout.addWidget(self.drivers_empty)
+
+        driver_controls = QWidget()
+        driver_controls_row = QHBoxLayout(driver_controls)
+        driver_controls_row.setContentsMargins(0, 0, 0, 0)
+        driver_controls_row.setSpacing(8)
+        self.drivers_search = QLineEdit()
+        self.drivers_search.setObjectName("driversSearch")
+        self.drivers_search.setAccessibleName("Search drivers")
+        self.drivers_search.setPlaceholderText("Search drivers")
+        self.drivers_search.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        driver_controls_row.addWidget(self.drivers_search)
+        self.drivers_select_all = QPushButton("All")
+        self.drivers_select_all.setObjectName("driversSelectAll")
+        self.drivers_select_all.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        driver_controls_row.addWidget(self.drivers_select_all)
+        self.drivers_select_none = QPushButton("None")
+        self.drivers_select_none.setObjectName("driversSelectNone")
+        self.drivers_select_none.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        driver_controls_row.addWidget(self.drivers_select_none)
+        self.drivers_search.textChanged.connect(self._on_driver_search_changed)
+        self.drivers_select_all.clicked.connect(lambda: self._set_all_drivers(True))
+        self.drivers_select_none.clicked.connect(lambda: self._set_all_drivers(False))
+        drivers_layout.addWidget(driver_controls)
+
+        self.drivers_count = QLabel("0 of 0 included")
+        self.drivers_count.setObjectName("driversCount")
+        drivers_layout.addWidget(self.drivers_count)
+
+        self.drivers_scroll = QScrollArea()
+        self.drivers_scroll.setObjectName("driversScrollArea")
+        self.drivers_scroll.setWidgetResizable(True)
+        self.drivers_scroll.setMaximumHeight(240)
+        self.drivers_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.drivers_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.drivers_options = QWidget()
         self.drivers_options.setObjectName("driverOptions")
         self.drivers_options_layout = QVBoxLayout(self.drivers_options)
         self.drivers_options_layout.setContentsMargins(0, 0, 0, 0)
-        drivers_layout.addWidget(self.drivers_options)
-        filters_layout.addWidget(drivers_box)
+        self.drivers_scroll.setWidget(self.drivers_options)
+        drivers_layout.addWidget(self.drivers_scroll)
+        panel_layout.addWidget(drivers_box)
+        self.drivers_panel.setVisible(False)
+        layout.addWidget(self.drivers_panel)
 
         thresholds_box = QGroupBox("Candidate thresholds")
         thresholds_layout = QVBoxLayout(thresholds_box)
@@ -922,6 +1018,9 @@ class MainWindow(QMainWindow):
             self.overlay_fps,
             *self.filter_checkboxes.values(),
             self.chk_autoscroll,
+            self.drivers_search,
+            self.drivers_select_all,
+            self.drivers_select_none,
             self.threshold_player_incident,
             self.threshold_offtrack,
             self.threshold_spin,
@@ -1064,9 +1163,9 @@ class MainWindow(QMainWindow):
         included = sum(
             1 for is_included in self.driver_inventory.values() if is_included
         )
-        self.drivers_toggle.setText(
-            f"Drivers ({included} of {len(self.driver_inventory)} included)"
-        )
+        text = f"{included} of {len(self.driver_inventory)} included"
+        self.drivers_toggle.setText(f"Drivers ({text})")
+        self.drivers_count.setText(text)
 
     def _apply_settings(self, settings: AppSettings) -> None:
         self._loading_settings = True
@@ -2388,6 +2487,8 @@ class MainWindow(QMainWindow):
         # the run are locked out and restored when the run finishes.
         for control in self._settings_controls:
             control.setEnabled(not recording)
+        for option in self._driver_option_widgets.values():
+            option.setEnabled(not recording)
         # Quick-select buttons only make sense when sessions are available.
         has_sessions = bool(self._session_options)
         self.sessions_current_btn.setEnabled(has_sessions and not recording)
