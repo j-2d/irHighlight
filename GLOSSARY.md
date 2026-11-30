@@ -89,7 +89,7 @@ The presentation layer of a **Final video**: the **Intro**, lower-thirds and lea
 _Avoid_: Presentation, graphics
 
 **Stop safely**:
-The action that pauses replay playback and ends native capture before a **Recording run** completes its output.
+The action that requests a safe stop for whichever scan, jump or **Recording run** is active; it stays available until that operation finishes.
 _Avoid_: Stop, cancel
 
 **Session**:
