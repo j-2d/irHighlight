@@ -32,6 +32,7 @@ class DomainDocumentationTests(unittest.TestCase):
     def test_readme_uses_glossary_definitions_for_the_reviewed_terms(self):
         defining_phrases = {
             "Event": "An Event is a Replay marker, a Candidate, or a Race start",
+            "Include": "the review choice on an Event that decides whether a Recording run captures it",
             "Replay marker": "incident marker iRacing stored in the replay tape",
             "Candidate": "telemetry-derived Event offered for review",
             "Race start": "synthetic Event that marks the race start",
@@ -51,6 +52,21 @@ class DomainDocumentationTests(unittest.TestCase):
                     self.readme_folded,
                     f"README must use the glossary wording for {term}",
                 )
+
+    def test_readme_states_default_visibility_and_hide_excluded_opt_in(self):
+        demo = self.readme.split("## Demo", 1)[1].split("![irHighlights review window]", 1)[0]
+        folded = demo.casefold()
+        for phrase in (
+            "every Event is listed by default",
+            "excluded Events stay visible but dimmed",
+            "Hide excluded is an explicit opt-in view toggle",
+            "turning it off restores them",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase.casefold(), folded)
+        self.assertNotIn(
+            "no Review filter or scan scope hides a row", self.readme_folded
+        )
 
     def test_readme_states_the_recorder_broadcast_and_windows_boundaries(self):
         self.assertIn("iRacing's recorder is the only video source".casefold(), self.readme_folded)
@@ -136,6 +152,47 @@ class DomainDocumentationTests(unittest.TestCase):
         self.assertIn("include", folded)
         self.assertIn("dimmed", folded)
         self.assertIn("does not change what discovery produces", folded)
+        self.assertNotIn("source toggle", self.readme_folded)
+
+    def test_readme_describes_persisted_driver_filter_settings(self):
+        settings_section = self.readme.split("## Settings and safety", 1)[1]
+        folded = settings_section.casefold()
+        for phrase in (
+            "atomic JSON settings store",
+            "excluded_drivers",
+            "hide_excluded",
+            "event_types_expanded",
+            "drivers_expanded",
+            "car index and the driver name iRacing reported",
+            "no exclusions",
+            "Hide excluded off",
+            "both drawers collapsed",
+            "older settings files",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase.casefold(), folded)
+
+    def test_readme_describes_drivers_drawer_and_driver_inclusion(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        for phrase in (
+            "Drivers to include",
+            "before any scan",
+            "at least one of those drivers is selected",
+            "bounded, scrollable list",
+            "search",
+            "All / None buttons",
+            "N of M included",
+            "editing an Event's Drivers cell does not change the filter",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase.casefold(), folded)
+
+    def test_readme_does_not_document_a_second_event_type_source_list(self):
+        workflow = self.readme.split("## Normal workflow", 1)[1].split("## Output", 1)[0]
+        folded = workflow.casefold()
+        self.assertIn("same source list used by discovery", folded)
+        self.assertIn("no separate Event type list".casefold(), folded)
         self.assertNotIn("source toggle", self.readme_folded)
 
     def test_agent_docs_reference_the_glossary_and_the_adrs(self):
