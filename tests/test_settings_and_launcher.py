@@ -25,11 +25,14 @@ class SettingsStoreTests(unittest.TestCase):
                         "player_incident": 2,
                         "offtrack": 3,
                         "spin": 2.25,
-                        "crash": 5.5,
                         "near_miss": 0.0002,
                     },
                 )
                 store.save(settings)
+
+                saved = json.loads((root / "settings.json").read_text(encoding="utf-8"))
+                self.assertNotIn("crash", saved["filters"])
+                self.assertNotIn("crash", saved["candidate_thresholds"])
 
                 loaded = store.load()
 
@@ -211,7 +214,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(defaults.race_start_handoff, loaded.race_start_handoff)
         self.assertEqual(defaults.race_start_search_seconds, loaded.race_start_search_seconds)
         for name in (
-            "race_start", "replay_marker", "player_incident", "spin", "crash", "offtrack"
+            "race_start", "replay_marker", "player_incident", "spin", "offtrack"
         ):
             with self.subTest(filter=name):
                 self.assertEqual(defaults.filters[name], loaded.filters[name])
@@ -264,22 +267,25 @@ class SettingsStoreTests(unittest.TestCase):
         defaults = settings_module.DEFAULT_CANDIDATE_THRESHOLDS
         self.assertEqual(defaults, loaded.candidate_thresholds)
         for key in (
-            "player_incident", "offtrack", "spin", "crash", "near_miss"
+            "player_incident", "offtrack", "spin", "near_miss"
         ):
             with self.subTest(key=key):
                 self.assertEqual(defaults[key], loaded.candidate_thresholds[key])
 
     def test_partial_candidate_thresholds_keep_saved_keys_and_default_the_rest(self):
         loaded = AppSettings.from_dict({
+            "filters": {"crash": True},
             "candidate_thresholds": {
-                "spin": 2.5, "near_miss": 0.0001, "unknown_key": 99
-            }
+                "spin": 2.5, "near_miss": 0.0001, "crash": 9.5, "unknown_key": 99
+            },
         })
 
         expected = settings_module.DEFAULT_CANDIDATE_THRESHOLDS.copy()
         expected.update({"spin": 2.5, "near_miss": 0.0001})
         self.assertEqual(expected, loaded.candidate_thresholds)
         self.assertNotIn("unknown_key", loaded.candidate_thresholds)
+        self.assertNotIn("crash", loaded.candidate_thresholds)
+        self.assertNotIn("crash", loaded.filters)
 
         # A saved non-mapping value leaves every threshold at its default.
         self.assertEqual(
@@ -299,9 +305,6 @@ class SettingsStoreTests(unittest.TestCase):
             ("spin", 0, 0.1),
             ("spin", 999, 10.0),
             ("spin", "bad", 1.15),
-            ("crash", 0, 0.5),
-            ("crash", 999, 20.0),
-            ("crash", "bad", 3.0),
             ("near_miss", 0, 0.000001),
             ("near_miss", 1, 0.01),
             ("near_miss", "bad", 0.00035),
@@ -312,6 +315,55 @@ class SettingsStoreTests(unittest.TestCase):
                     {"candidate_thresholds": {key: raw}}
                 )
                 self.assertEqual(expected, loaded.candidate_thresholds[key])
+
+    def test_fresh_settings_omit_removed_candidate_source_and_threshold(self):
+        defaults = AppSettings()
+        saved = defaults.to_dict()
+
+        self.assertNotIn("crash", defaults.filters)
+        self.assertNotIn("crash", defaults.candidate_thresholds)
+        self.assertNotIn("crash", settings_module.CANDIDATE_THRESHOLD_LIMITS)
+        self.assertNotIn("crash", saved["filters"])
+        self.assertNotIn("crash", saved["candidate_thresholds"])
+        self.assertEqual(
+            {"player_incident", "offtrack", "spin", "near_miss"},
+            set(defaults.candidate_thresholds),
+        )
+
+    def test_legacy_crash_keys_load_ignored_and_are_omitted_on_next_save(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.json"
+            path.write_text(json.dumps({
+                "filters": {"crash": True, "spin": False},
+                "candidate_thresholds": {
+                    "player_incident": 2,
+                    "offtrack": 3,
+                    "spin": 2.25,
+                    "crash": 9.5,
+                    "near_miss": 0.0002,
+                },
+            }), encoding="utf-8")
+            store = SettingsStore(path)
+            loaded = store.load()
+
+            self.assertNotIn("crash", loaded.filters)
+            self.assertNotIn("crash", loaded.candidate_thresholds)
+            self.assertFalse(hasattr(loaded, "crash"))
+            self.assertFalse(loaded.filters["spin"])
+            self.assertEqual(2, loaded.candidate_thresholds["player_incident"])
+            self.assertEqual(3, loaded.candidate_thresholds["offtrack"])
+            self.assertEqual(2.25, loaded.candidate_thresholds["spin"])
+            self.assertEqual(0.0002, loaded.candidate_thresholds["near_miss"])
+
+            store.save(loaded)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertNotIn("crash", saved["filters"])
+        self.assertNotIn("crash", saved["candidate_thresholds"])
+        self.assertEqual(2, saved["candidate_thresholds"]["player_incident"])
+        self.assertEqual(3, saved["candidate_thresholds"]["offtrack"])
+        self.assertEqual(2.25, saved["candidate_thresholds"]["spin"])
+        self.assertEqual(0.0002, saved["candidate_thresholds"]["near_miss"])
 
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
